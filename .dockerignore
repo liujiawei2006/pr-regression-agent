@@ -1,0 +1,4 @@
+*
+!docker/
+!docker/Dockerfile
+!docker/pytest_probe.py

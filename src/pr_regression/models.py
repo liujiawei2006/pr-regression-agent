@@ -10,3 +10,9 @@ class RunResult(BaseModel):
     outcome: Outcome
     duration_ms: int
     detail: str
+
+
+class TestCase(BaseModel):
+    source: str
+    node_id: str
+    assertion_line: int
