@@ -118,11 +118,42 @@ flowchart LR
 
 **接口** `review(pair: RevisionPair, mode: Mode, model: ModelClient) -> list[Candidate]`；`main(argv: Sequence[str] | None = None) -> int`；`write_report(report: Report, path: Path) -> None`。`Candidate(path, line, trigger, expected, suspected, test)`，其中 `test: TestCase | None`。`Mode` 取 `diff`、`single`、`dual`。模型适配器返回 Pydantic 校验后的结果及输入、输出 Token 用量。
 
-- [ ] 在 `tests/test_cli.py` 注入假模型、PR 读取器和执行器。断言三种样例的终端摘要分别为三个中文状态，且 JSON 含 `before_sha`、`after_sha`、每个候选的文件行号、触发条件、预期、可疑行为、测试源码和执行结果。断言空候选输出 `本次未发现`，两版均通过的候选加一个未验证候选时输出 `待验证`。断言 `diff` 模式不会调用文件读取器或执行器。模拟 `SourceError("PR head changed")`，断言报告状态为 `待验证`、原因含 `PR head changed`，且未调用执行器。
-- [ ] 运行 `python -m pytest tests/test_cli.py -q`，确认入口尚未接通时失败。
-- [ ] 实现模式及 CLI。命令为 `pr-regression-agent PR_URL --mode {diff,single,dual} --image pr-regression-test --output report.json`，默认 `single`。`diff` 只产出候选，候选标为待验证。`single` 在一个模型会话中读取上下文并产出假设和用例。`dual` 由审查会话提出假设、验证会话生成用例。两种工具模式共用读取与执行接口。单 Agent 和双 Agent 的模型及总预算由同一配置指定。模型凭证留在宿主。报告汇总优先级为已复现、待验证、本次未发现，记录耗时和 Token。`checkout_pr` 抛出 `SourceError` 时输出「待验证」并在报告保留原因和可用的 PR 元数据，未取得的运行 SHA 留空。
+- [x] 在 `tests/test_cli.py` 注入假模型、PR 读取器和执行器。断言三种样例的终端摘要分别为三个中文状态，且 JSON 含 `before_sha`、`after_sha`、每个候选的文件行号、触发条件、预期、可疑行为、测试源码和执行结果。断言空候选输出 `本次未发现`，两版均通过的候选加一个未验证候选时输出 `待验证`。断言 `diff` 模式不会调用文件读取器或执行器。模拟 `SourceError("PR head changed")`，断言报告状态为 `待验证`、原因含 `PR head changed`，且未调用执行器。
+- [x] 运行 `python -m pytest tests/test_cli.py -q`，确认入口尚未接通时失败。
+- [x] 实现模式及 CLI。命令为 `pr-regression-agent PR_URL --mode {diff,single,dual} --image pr-regression-test --output report.json`，默认 `single`。`diff` 只产出候选，候选标为待验证。`single` 在一个模型会话中读取上下文并产出假设和用例。`dual` 由审查会话提出假设、验证会话生成用例。两种工具模式共用读取与执行接口。单 Agent 和双 Agent 的模型及总预算由同一配置指定。模型凭证留在宿主。报告汇总优先级为已复现、待验证、本次未发现，记录耗时和 Token。`checkout_pr` 抛出 `SourceError` 时输出「待验证」并在报告保留原因和可用的 PR 元数据，未取得的运行 SHA 留空。
 - [ ] 重跑 CLI 测试。再对三个自有样例 PR 用真实 CLI 验收，核对两个 SHA、状态及报告中的证据。把命令、参数和验收方式补入 README。
-- [ ] 单独提交 CLI、审查模式和报告。
+- [x] 单独提交 CLI、审查模式和报告。
+
+#### 任务四 CLI 使用与验收
+
+在项目根目录执行 `python -m pip install -e ".[test]"` 安装命令。工具模式还需要启动 Docker，并运行 `docker build -t pr-regression-test -f docker/Dockerfile .` 准备用例镜像。
+
+在宿主环境设置以下变量。模型服务需支持 Chat Completions JSON 请求、JSON 对象回复以及 `usage.prompt_tokens`、`usage.completion_tokens` 计量。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `PR_MODEL_URL` | 完整的 HTTPS Chat Completions 请求地址 |
+| `PR_MODEL_NAME` | 服务提供的模型名称 |
+| `PR_MODEL_KEY` | 服务需要鉴权时设置的 Bearer 凭证 |
+| `PR_TOKEN_BUDGET` | 每次 PR 审查共享的输入与输出总预算，默认 64000。请求前按消息字节数保守预留输入空间，响应后按服务端用量累计 |
+
+将下例中的 `OWNER/REPO` 和 PR 编号替换为自有样例的实际值。
+
+```powershell
+pr-regression-agent https://github.com/OWNER/REPO/pull/1 --mode single --image pr-regression-test --output report.json
+```
+
+`--mode` 默认为 `single`，在一个会话中按需读取文件并生成用例。`dual` 用独立会话审查和编写测试，共享模型和预算。`diff` 仅提交差异，有候选时标记为「待验证」。默认镜像为 `pr-regression-test`，每个版本限时 30 秒。报告默认写入 `report.json`；写入成功时退出码为 0，审查结论读取 `status`。
+
+**验收**：运行 `python -m pytest tests/test_cli.py -q`。其中三组本地集成用例使用真实 Git 快照和 Docker，固定 GitHub API 和模型的响应。线上验收时，对三个自有样例 PR 分别运行上述命令，指定不同的输出路径。核对 `before_sha` 为共同祖先、`after_sha` 为 PR head，并检查以下证据。
+
+| 样例 | 报告中的预期证据 |
+| --- | --- |
+| 空检索提示消失 | 旧版通过，新版触发目标断言，结论为「已复现」 |
+| 两版均保留提示 | 两版同一用例均通过，或审查未提出候选，结论为「本次未发现」 |
+| 新版缺少依赖 | 新版在目标断言前失败，候选为「待验证」，运行详情记录原因 |
+
+报告中每个候选保留源码位置、触发条件、预期行为、可疑行为、测试源码和双版本结果。PR head 在获取期间变化时，报告保留 API 元数据及失败原因，运行 SHA 留空。
 
 ### 任务 5 · 在同一批 PR 上跑对照评估
 
