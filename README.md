@@ -163,12 +163,20 @@ pr-regression-agent https://github.com/OWNER/REPO/pull/1 --mode single --image p
 - [x] 运行 `python -m pytest tests/test_evaluation.py -q`，确认汇总模块缺失时失败。
 - [x] 实现 `evaluation/run.py`，从 `evaluation/cases.json` 读入同一批样例及标签，调用三个模式并保存原始报告。输出各模式的检出数、误报数、复现数、待验证数、耗时与 Token。单、双 Agent 固定相同模型、工具和总预算。
 - [x] 重跑评估测试。执行 `python evaluation/run.py --cases evaluation/cases.json`，检查三个模式使用相同的 PR 和 SHA 对，能从原始报告追溯统计值。已核对三个真实 PR 的九份输入记录，并从磁盘重算汇总。
-- [ ] 配置模型服务后，取得三种模式的真实检出、误报、复现和 Token 用量，核对每个模式的 `failed_runs` 和 `excluded` 均为 0。
+- [x] 配置模型服务后，取得三种模式的真实检出、误报、复现和 Token 用量，核对每个模式的 `failed_runs` 和 `excluded` 均为 0。
 - [x] 单独提交评估脚本和标签。
 
 #### 运行任务五
 
 安装项目并按任务四配置模型、启动 Docker 后，在项目根目录运行：
+
+使用 DeepSeek 官方服务时，在同一个 PowerShell 会话设置以下变量。`DEEPSEEK_API_KEY` 应由宿主环境提供。三个模式会共用模型和预算，模型请求包含样例 diff 和按需读取的源码。
+
+```powershell
+$env:PR_MODEL_URL = 'https://api.deepseek.com/chat/completions'
+$env:PR_MODEL_NAME = 'deepseek-flash'
+$env:PR_MODEL_KEY = $env:DEEPSEEK_API_KEY
+```
 
 ```powershell
 python evaluation/run.py --cases evaluation/cases.json
@@ -185,3 +193,15 @@ python evaluation/run.py --cases evaluation/cases.json
 每个批次保留标签副本 `cases.json`、按标签序号和模式命名的原始报告（如 `001-dual.json`）以及 `summary.json`。只有 URL 和两个 SHA 均匹配的报告纳入统计。回归行为通过文件路径、触发条件和预期行为两组同义词匹配，每组至少命中一个；同一行为在一个 PR、一个模式下最多各计一次检出和复现。已标注回归或正常的样例中，未匹配的候选按文件、触发条件、预期和怀疑行为去重计误报。措辞未被同义词表覆盖时可能漏配，可回看原始报告核对。
 
 `unverified_cases` 是人工待验证样例数，`unverified_reports` 是程序给出「待验证」的报告数。`excluded` 记录不符合批次的报告，`failed_runs` 记录 SHA 匹配但审查流程出错的次数。出现拉取、模型配置或调用错误时，脚本保存已取得的证据并返回退出码 1。有失败或排除项的批次不能当作完整的模型对照结果。
+
+#### DeepSeek 实测结果（2026-11-24）
+
+三个固定 PR 使用 DeepSeek 官方 `deepseek-flash` 非思考模式，每个 PR 的每种模式预算均为 64000 Token。修正验证会话的候选与测试对应关系后，重新运行全部三个 dual 样例；diff 和 single 沿用同配置的上一批原始报告。九份报告均通过 SHA 校验。
+
+| 模式 | 检出 | 误报 | 复现 | 待验证报告 | 用时（秒） | 输入 / 输出 Token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| diff | 1 | 0 | 0 | 2 | 4.79 | 1782 / 262 |
+| single | 1 | 0 | 1 | 1 | 17.14 | 18212 / 564 |
+| dual | 1 | 0 | 0 | 1 | 5.86 | 7029 / 277 |
+
+PR #1 的 single 用例在旧版通过，在新版目标断言失败。dual 检出了同一行为，但标错断言行号，用例未进入执行器。PR #2 三种模式均无候选。PR #3 的 single 在新版运行时得到待验证，dual 无候选；该样例按待验证标签单列。表内耗时与用量仅计入选的九份报告。

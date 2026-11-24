@@ -79,16 +79,19 @@ def test_dual_mixed(app):
     model, run = app
     model.complete.side_effect = [
         agents.Findings(candidates=[FINDING, dict(FINDING, line=9)]),
-        agents.Tests(tests=[TEST, None]),
+        agents.Verification(test=TEST),
+        agents.Verification(test=None),
     ]
     passed = RunResult(outcome="pass", duration_ms=1, detail="")
     cli.run_pair.return_value = (passed, passed)
     report = run("--mode", "dual")
     assert report["status"] == "待验证"
     assert [c["status"] for c in report["candidates"]] == ["本次未发现", "待验证"]
-    first, second = model.complete.call_args_list
+    first, second, third = model.complete.call_args_list
     assert first.args[0][0] != second.args[0][0]
     assert "qa.py" in second.args[0][1]["content"]
+    assert second.args[0] is third.args[0]
+    assert json.loads(third.args[0][-2]["content"])["candidate"]["line"] == 9
     cli.run_pair.assert_called_once()
 
 
@@ -113,6 +116,29 @@ def test_budget_exhaustion(monkeypatch):
         client.complete([{"role": "user", "content": "diff"}], agents.TypeAdapter(agents.Findings))
     transport.assert_not_called()
     assert (client.input_tokens, client.output_tokens) == (60, 30)
+
+
+@pytest.mark.parametrize("valid_retry", [True, False])
+def test_model_format_retry(app, monkeypatch, valid_retry):
+    """验证回复格式错误只重试一次，成功和失败的请求都累计用量。"""
+    _, run = app
+    endpoint = "https://api.deepseek.com/chat/completions" if valid_retry else "https://model.example/chat/completions"
+    client = agents.ModelClient(endpoint, "deepseek-flash", "", 64000)
+    monkeypatch.setattr(cli.ModelClient, "from_env", Mock(return_value=client))
+    replies = ["[]", '{"candidates":[]}' if valid_retry else "[]"]
+    transport = Mock(side_effect=[
+        BytesIO(json.dumps({"choices": [{"message": {"content": reply}}],
+                            "usage": {"prompt_tokens": 20, "completion_tokens": 5}}).encode())
+        for reply in replies
+    ])
+    monkeypatch.setattr(agents, "urlopen", transport)
+    report = run()
+    assert transport.call_count == 2
+    for call in transport.call_args_list:
+        payload = json.loads(call.args[0].data)
+        assert payload.get("thinking") == ({"type": "disabled"} if valid_retry else None)
+    assert (report["input_tokens"], report["output_tokens"]) == (40, 10)
+    assert report["status"] == ("本次未发现" if valid_retry else "待验证")
 
 
 def test_reproduced_takes_priority(app):
