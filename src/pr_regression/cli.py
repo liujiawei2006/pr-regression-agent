@@ -36,6 +36,17 @@ def _verify(candidate: Candidate, pair: RevisionPair, report: Report) -> Evidenc
     return entry
 
 
+def review_snapshot(pair: RevisionPair, report: Report, model: ModelClient) -> None:
+    """在已固定的快照上执行一种模式，将证据和本轮模型用量填入报告。"""
+    report.before_sha, report.after_sha = pair.before_sha, pair.after_sha
+    try:
+        for candidate in review(pair, report.mode, model):
+            report.candidates.append(_verify(candidate, pair, report))
+    finally:
+        # 模型在后续请求失败时，先前成功请求的用量仍属于本轮。
+        report.input_tokens, report.output_tokens = model.input_tokens, model.output_tokens
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """审查一个 GitHub PR 并写出报告，报告写入成功时返回零。"""
     parser = argparse.ArgumentParser(description="验证 Python PR 的功能回归")
@@ -46,20 +57,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     report = Report(url=args.url, mode=args.mode, image=args.image)
     started = monotonic()
-    model = None
     try:
         report.pr = read_pr(args.url)
         with TemporaryDirectory(prefix="pr-review-") as directory:
             pair = checkout_pr(report.pr, Path(directory))
             # 只有拿到完整快照之后才记录实际验证用的提交。
             report.before_sha, report.after_sha = pair.before_sha, pair.after_sha
-            model = ModelClient.from_env()
-            for candidate in review(pair, report.mode, model):
-                report.candidates.append(_verify(candidate, pair, report))
+            review_snapshot(pair, report, ModelClient.from_env())
     except (SourceError, ModelError, OSError) as error:
         report.reason = str(error)
-    if model is not None:
-        report.input_tokens, report.output_tokens = model.input_tokens, model.output_tokens
     report.duration_ms = int((monotonic() - started) * 1000)
     report.status = report.summarize()
     try:

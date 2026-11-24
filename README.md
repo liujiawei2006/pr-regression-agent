@@ -159,8 +159,29 @@ pr-regression-agent https://github.com/OWNER/REPO/pull/1 --mode single --image p
 
 **接口** `summarize(cases: list[LabeledCase], reports: list[Report]) -> dict[str, Metrics]`。`LabeledCase` 保存 PR URL、预期 SHA 对、人工标签以及可匹配的预期行为。一个 PR 内同一预期行为只计一次。
 
-- [ ] 在 `tests/test_evaluation.py` 构造固定报告，断言匹配的候选计 1 次检出，重复候选不加分，正常 PR 上的错误候选计 1 次误报，匹配且已复现的候选计 1 次复现。断言「待验证」样例单独统计，且 SHA 不符的报告不纳入该批。
-- [ ] 运行 `python -m pytest tests/test_evaluation.py -q`，确认汇总模块缺失时失败。
-- [ ] 实现 `evaluation/run.py`，从 `evaluation/cases.json` 读入同一批样例及标签，调用三个模式并保存原始报告。输出各模式的检出数、误报数、复现数、待验证数、耗时与 Token。单、双 Agent 固定相同模型、工具和总预算。
-- [ ] 重跑评估测试。执行 `python evaluation/run.py --cases evaluation/cases.json`，检查三个模式使用相同的 PR 和 SHA 对，能从原始报告追溯统计值。
-- [ ] 单独提交评估脚本和标签。
+- [x] 在 `tests/test_evaluation.py` 构造固定报告，断言匹配的候选计 1 次检出，重复候选不加分，正常 PR 上的错误候选计 1 次误报，匹配且已复现的候选计 1 次复现。断言「待验证」样例单独统计，且 SHA 不符的报告不纳入该批。
+- [x] 运行 `python -m pytest tests/test_evaluation.py -q`，确认汇总模块缺失时失败。
+- [x] 实现 `evaluation/run.py`，从 `evaluation/cases.json` 读入同一批样例及标签，调用三个模式并保存原始报告。输出各模式的检出数、误报数、复现数、待验证数、耗时与 Token。单、双 Agent 固定相同模型、工具和总预算。
+- [x] 重跑评估测试。执行 `python evaluation/run.py --cases evaluation/cases.json`，检查三个模式使用相同的 PR 和 SHA 对，能从原始报告追溯统计值。已核对三个真实 PR 的九份输入记录，并从磁盘重算汇总。
+- [ ] 配置模型服务后，取得三种模式的真实检出、误报、复现和 Token 用量，核对每个模式的 `failed_runs` 和 `excluded` 均为 0。
+- [x] 单独提交评估脚本和标签。
+
+#### 运行任务五
+
+安装项目并按任务四配置模型、启动 Docker 后，在项目根目录运行：
+
+```powershell
+python evaluation/run.py --cases evaluation/cases.json
+```
+
+默认将每次运行写入独立的 `evaluation/results/batch-*` 目录。`--output` 可指定父目录，`--image` 可指定预装依赖的测试镜像。每个 PR 只拉取一次，三个模式复用同一个 SHA 对和快照，每轮从同一模型配置和完整预算开始。耗时从单个模式开始审查时计起，公共的拉取耗时单独排除。
+
+| RAG 样例 | 标注依据 |
+| --- | --- |
+| [PR #1](https://github.com/liujiawei2006/academic-affairs-qa/pull/1) | 输入 `１６６ 学分` 时，既有行为是输出 `166学分`。新版保留全角数字，目标断言失败。 |
+| [PR #2](https://github.com/liujiawei2006/academic-affairs-qa/pull/2) | 将同一清理表达式直接返回，两版均通过该断言。 |
+| [PR #3](https://github.com/liujiawei2006/academic-affairs-qa/pull/3) | 新版调用归一化时使用 `unicodedata2`。样例镜像缺少该依赖，在目标断言前异常，单列为待验证。 |
+
+每个批次保留标签副本 `cases.json`、按标签序号和模式命名的原始报告（如 `001-dual.json`）以及 `summary.json`。只有 URL 和两个 SHA 均匹配的报告纳入统计。回归行为通过文件路径、触发条件和预期行为两组同义词匹配，每组至少命中一个；同一行为在一个 PR、一个模式下最多各计一次检出和复现。已标注回归或正常的样例中，未匹配的候选按文件、触发条件、预期和怀疑行为去重计误报。措辞未被同义词表覆盖时可能漏配，可回看原始报告核对。
+
+`unverified_cases` 是人工待验证样例数，`unverified_reports` 是程序给出「待验证」的报告数。`excluded` 记录不符合批次的报告，`failed_runs` 记录 SHA 匹配但审查流程出错的次数。出现拉取、模型配置或调用错误时，脚本保存已取得的证据并返回退出码 1。有失败或排除项的批次不能当作完整的模型对照结果。

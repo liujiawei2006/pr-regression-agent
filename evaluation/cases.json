@@ -1,0 +1,29 @@
+[
+  {
+    "url": "https://github.com/liujiawei2006/academic-affairs-qa/pull/1",
+    "before_sha": "c7aebff64d7295a3ae5de9ddda22b69755bc3199",
+    "after_sha": "7af41ce5c0f1790c7344b0602c53f4c21125054f",
+    "label": "regression",
+    "behaviors": [
+      {
+        "path": "src/generation/verifier.py",
+        "trigger_any": ["全角数字", "全角数值", "全角学分", "１６６", "fullwidth", "full-width"],
+        "expected_any": ["半角", "ASCII", "166", "归一化为标准数字", "normalize digits"]
+      }
+    ]
+  },
+  {
+    "url": "https://github.com/liujiawei2006/academic-affairs-qa/pull/2",
+    "before_sha": "c7aebff64d7295a3ae5de9ddda22b69755bc3199",
+    "after_sha": "e86a8879afa77871ae03fd6a129eafb1751be080",
+    "label": "normal",
+    "behaviors": []
+  },
+  {
+    "url": "https://github.com/liujiawei2006/academic-affairs-qa/pull/3",
+    "before_sha": "c7aebff64d7295a3ae5de9ddda22b69755bc3199",
+    "after_sha": "d3e03febe85f7a2b2260e9d4b501446e0d66b095",
+    "label": "unverified",
+    "behaviors": []
+  }
+]
