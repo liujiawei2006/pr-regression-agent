@@ -19,7 +19,7 @@ docker build -t pr-regression-test -f docker/Dockerfile .
 
 ### 2. 配置模型
 
-下例直连 DeepSeek 官方 API。先在宿主环境配置 `DEEPSEEK_API_KEY`，然后在运行 CLI 的同一 PowerShell 会话执行以下命令。
+直连 DeepSeek 官方 API 时默认开启思考模式，重试沿用当前设置。可将 `PR_DEEPSEEK_THINKING` 设为 `disabled` 做关闭思考的对照。JSON 报告的 `requests` 按发送顺序记录模型名、实际思考设置、输出上限、结束原因及用量。先在宿主环境配置 `DEEPSEEK_API_KEY`，然后在运行 CLI 的同一 PowerShell 会话执行以下命令。
 
 ```powershell
 $env:PR_MODEL_URL = 'https://api.deepseek.com/chat/completions'
@@ -33,6 +33,7 @@ $env:PR_MODEL_KEY = $env:DEEPSEEK_API_KEY
 | `PR_MODEL_NAME` | 模型名称 |
 | `PR_MODEL_KEY` | 模型服务的 Bearer 凭证，按服务要求配置 |
 | `PR_TOKEN_BUDGET` | 单个 PR 在单种模式下的输入与输出总预算，默认 `64000`。双 Agent 的两个会话共享这份预算 |
+| `PR_MAX_OUTPUT_TOKENS` | 单次请求的输出上限，默认 `4096`。总预算不足时自动缩小。 |
 
 模型服务需返回 JSON 对象，并提供 `usage.prompt_tokens` 和 `usage.completion_tokens`。请求包含 PR diff，工具模式还会按需发送从固定快照读取的源码。模型调用按服务商规则计费。
 

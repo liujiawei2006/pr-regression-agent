@@ -24,9 +24,18 @@ def _verify(candidate: Candidate, pair: RevisionPair, report: Report) -> Evidenc
         if test.node_id.partition("::")[0] != "test_case.py":
             raise ValueError("生成的用例必须位于 test_case.py")
         # 模型给出的目标行必须指向真实 assert，避免把普通异常位置当作行为证据。
-        if not any(isinstance(node, ast.Assert) and node.lineno == test.assertion_line
-                   for node in ast.walk(ast.parse(test.source))):
-            raise ValueError("目标行没有 assert 语句")
+        module = ast.parse(test.source)
+        assertions = [node for node in ast.walk(module) if isinstance(node, ast.Assert)]
+        if not any(node.lineno == test.assertion_line for node in assertions):
+            # 仅在整份用例有唯一断言且它直接属于目标函数时纠正模型的行号。
+            selector = test.node_id.partition("::")[2]
+            if len(assertions) != 1 or not any(
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == selector and assertions[0] in node.body for node in module.body
+            ):
+                raise ValueError("目标行没有 assert 语句")
+            test = test.model_copy(update={"assertion_line": assertions[0].lineno})
+            entry.test = test
         entry.before, entry.after = run_pair(
             pair.before_dir, pair.after_dir, test, image=report.image, timeout_s=30
         )
@@ -45,6 +54,7 @@ def review_snapshot(pair: RevisionPair, report: Report, model: ModelClient) -> N
     finally:
         # 模型在后续请求失败时，先前成功请求的用量仍属于本轮。
         report.input_tokens, report.output_tokens = model.input_tokens, model.output_tokens
+        report.requests = list(model.requests)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

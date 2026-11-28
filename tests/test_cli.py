@@ -21,7 +21,8 @@ def app(monkeypatch, tmp_path):
     """注入固定提交和假依赖，使 CLI 用例能检查报告和调用次数。"""
     pr = PullRequest("owner", "repo", 1, "b" * 40, "c" * 40)
     pair = RevisionPair("a" * 40, pr.head_sha, tmp_path, tmp_path, "patch")
-    model = Mock(input_tokens=10, output_tokens=5)
+    model = Mock(input_tokens=10, output_tokens=5, requests=[], max_output_tokens=4096)
+    model.available_output.return_value = 64000
     monkeypatch.setattr(cli, "read_pr", Mock(return_value=pr))
     monkeypatch.setattr(cli, "checkout_pr", Mock(return_value=pair))
     monkeypatch.setattr(cli.ModelClient, "from_env", Mock(return_value=model))
@@ -62,6 +63,42 @@ def test_single_evidence(app, capsys, outcome, status):
     assert report["input_tokens"] == 10 and report["output_tokens"] == 5
     assert "source text" in model.complete.call_args.args[0][-1]["content"]
     assert cli.run_pair.call_args.kwargs["timeout_s"] == 30
+
+
+def test_single_reads_requested_excerpt(app):
+    """验证单会话从指定行读取最多一百行，超出文件末尾时能获知总行数。"""
+    model, run = app
+    agents.read_context.return_value = "\n".join(str(i) for i in range(1, 251))
+    model.complete.side_effect = [
+        agents.ReadExcerpt(path="qa.py", revision="after", start_line=42),
+        agents.ReadExcerpt(path="qa.py", revision="after", start_line=251),
+        agents.Findings(candidates=[]),
+    ]
+    run()
+    messages = model.complete.call_args.args[0]
+    excerpts = [json.loads(m["content"])["file_result"] for m in messages
+                if m["role"] == "user" and "file_result" in json.loads(m["content"])]
+    assert excerpts == ["\n".join(str(i) for i in range(42, 142)), "文件在第 250 行结束"]
+
+
+@pytest.mark.parametrize(("body", "correctable"), [
+    ("    assert True", True),
+    ("    assert True\n    assert False", False),
+    ("    def helper():\n        assert True", False),
+])
+def test_single_wrong_assertion_line(app, body, correctable):
+    """验证错标行号只在目标函数直接包含唯一断言时修正并记录。"""
+    model, run = app
+    test = dict(TEST, source=f"def test_value():\n{body}\n", assertion_line=9)
+    model.complete.return_value = agents.Findings(candidates=[dict(FINDING, test=test)])
+    passed = RunResult(outcome="pass", duration_ms=1, detail="")
+    cli.run_pair.return_value = (passed, passed)
+    entry, = run()["candidates"]
+    if correctable:
+        assert entry["test"]["assertion_line"] == cli.run_pair.call_args.args[2].assertion_line == 2
+    else:
+        assert entry["status"] == "待验证"
+        cli.run_pair.assert_not_called()
 
 
 @pytest.mark.parametrize(("findings", "status"), [([], "本次未发现"), ([FINDING], "待验证")])
@@ -120,25 +157,115 @@ def test_budget_exhaustion(monkeypatch):
 
 @pytest.mark.parametrize("valid_retry", [True, False])
 def test_model_format_retry(app, monkeypatch, valid_retry):
-    """验证回复格式错误只重试一次，成功和失败的请求都累计用量。"""
+    """验证格式重试保留每次请求的实际参数、结束原因与独立用量。"""
     _, run = app
     endpoint = "https://api.deepseek.com/chat/completions" if valid_retry else "https://model.example/chat/completions"
     client = agents.ModelClient(endpoint, "deepseek-flash", "", 64000)
     monkeypatch.setattr(cli.ModelClient, "from_env", Mock(return_value=client))
     replies = ["[]", '{"candidates":[]}' if valid_retry else "[]"]
     transport = Mock(side_effect=[
-        BytesIO(json.dumps({"choices": [{"message": {"content": reply}}],
+        BytesIO(json.dumps({"choices": [{"message": {"content": reply}, "finish_reason": reason}],
                             "usage": {"prompt_tokens": 20, "completion_tokens": 5}}).encode())
-        for reply in replies
+        for reply, reason in zip(replies, ["length", "stop"])
     ])
     monkeypatch.setattr(agents, "urlopen", transport)
     report = run()
     assert transport.call_count == 2
+    assert [r["finish_reason"] for r in report["requests"]] == ["length", "stop"]
+    assert report["requests"][0]["validation_error"] == "schema_mismatch"
+    assert report["requests"][0]["invalid_fields"] == ["Findings", "ReadExcerpt"]
+    for request, call in zip(report["requests"], transport.call_args_list):
+        sent = json.loads(call.args[0].data)
+        assert request["max_tokens"] == sent["max_tokens"]
+        assert request["model"] == sent["model"]
+        assert request["thinking"] == sent.get("thinking", {}).get("type")
+        assert request["usage"] == {"prompt_tokens": 20, "completion_tokens": 5}
     for call in transport.call_args_list:
         payload = json.loads(call.args[0].data)
-        assert payload.get("thinking") == ({"type": "disabled"} if valid_retry else None)
+        assert payload.get("thinking") == ({"type": "enabled"} if valid_retry else None)
     assert (report["input_tokens"], report["output_tokens"]) == (40, 10)
     assert report["status"] == ("本次未发现" if valid_retry else "待验证")
+
+
+@pytest.mark.parametrize(("content", "expected"), [
+    (None, "empty_content"),
+    ("  ", "empty_content"),
+    ('{"candidates":', "invalid_json"),
+])
+def test_model_reply_validation_diagnostic(monkeypatch, content, expected):
+    """验证空正文和非法 JSON 各有独立诊断，结束原因仍可用于判断截断。"""
+    client = agents.ModelClient("https://model.example", "fixture", "", 64000)
+    reply = {"choices": [{"message": {"content": content}, "finish_reason": "length"}],
+             "usage": {"prompt_tokens": 20, "completion_tokens": 5}}
+    monkeypatch.setattr(agents, "urlopen", Mock(return_value=BytesIO(json.dumps(reply).encode())))
+    with pytest.raises(agents.ReplyFormatError) as error:
+        client.complete([], agents.TypeAdapter(agents.Findings))
+    assert error.value.content == content
+    request, = client.requests
+    assert request.validation_error == expected
+    assert request.finish_reason == "length"
+    assert request.invalid_fields == []
+
+
+def test_session_can_disable_format_retry(tmp_path):
+    """验证调试会话在首个格式错误时终止，并保留失败正文供调用方读取。"""
+    pair = RevisionPair("a" * 40, "b" * 40, tmp_path, tmp_path, "patch")
+    model = Mock()
+    model.complete.side_effect = agents.ReplyFormatError("格式错误", content="invalid")
+    with pytest.raises(agents.ReplyFormatError) as error:
+        agents._session(pair, model, "", {}, agents.Findings, False, retry_format=False)
+    model.complete.assert_called_once()
+    assert error.value.content == "invalid"
+
+
+@pytest.mark.parametrize("final_content", ['{"candidates":[]}', '{"revision":"after","path":"qa.py"}'])
+def test_candidate_session_reserves_final_output(monkeypatch, tmp_path, final_content):
+    """验证源码片段挤占预算时仍发送完整额度的最终请求，并拒绝继续读取。"""
+    pair = RevisionPair("a" * 40, "b" * 40, tmp_path, tmp_path, "patch")
+    client = agents.ModelClient("https://model.example", "fixture", "", 6000, max_output_tokens=2000)
+    read = Mock(return_value="\n".join(["x" * 100] * 100))
+    monkeypatch.setattr(agents, "read_context", read)
+    transport = Mock(side_effect=[
+        BytesIO(json.dumps({"choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 300, "completion_tokens": 100}}).encode())
+        for content in ['{"revision":"after","path":"qa.py"}', final_content]
+    ])
+    monkeypatch.setattr(agents, "urlopen", transport)
+    if final_content.startswith('{"candidates"'):
+        result = agents._session(pair, client, "", {"diff": pair.diff}, agents.Findings, True,
+                                 excerpt_reads=True, reserve_final=True, retry_format=False)
+        assert result.candidates == []
+    else:
+        with pytest.raises(agents.ReplyFormatError):
+            agents._session(pair, client, "", {"diff": pair.diff}, agents.Findings, True,
+                            excerpt_reads=True, reserve_final=True, retry_format=False)
+    read.assert_called_once()
+    assert transport.call_count == 2
+    first, final = [json.loads(call.args[0].data) for call in transport.call_args_list]
+    assert 0 < first["max_tokens"] < final["max_tokens"] == 2000
+    assert "ReadExcerpt" in first["messages"][0]["content"]
+    assert "ReadExcerpt" not in final["messages"][0]["content"]
+    assert json.loads(final["messages"][-1]["content"]) == {"diff": "patch"}
+
+
+@pytest.mark.parametrize(("budget", "expected_limit"), [(1000, 932), (64000, 8192)])
+def test_disabled_thinking_transport_failure(monkeypatch, budget, expected_limit):
+    """验证传输失败时仍记录思考开关、配置与预算共同决定的额度以及缺失的服务端数据。"""
+    monkeypatch.setenv("PR_MODEL_URL", "https://api.deepseek.com/v1/chat/completions")
+    monkeypatch.setenv("PR_MODEL_NAME", "fixture")
+    monkeypatch.setenv("PR_DEEPSEEK_THINKING", "disabled")
+    monkeypatch.setenv("PR_TOKEN_BUDGET", str(budget))
+    monkeypatch.setenv("PR_MAX_OUTPUT_TOKENS", "8192")
+    client = agents.ModelClient.from_env()
+    transport = Mock(side_effect=OSError("network down"))
+    monkeypatch.setattr(agents, "urlopen", transport)
+    with pytest.raises(agents.ModelError, match="模型调用失败"):
+        client.complete([{"role": "user", "content": "diff"}], agents.TypeAdapter(agents.Findings))
+    sent = json.loads(transport.call_args.args[0].data)
+    request, = client.requests
+    assert request.thinking == sent["thinking"]["type"] == "disabled"
+    assert request.max_tokens == sent["max_tokens"] == expected_limit
+    assert request.finish_reason is None and request.usage is None
 
 
 def test_reproduced_takes_priority(app):

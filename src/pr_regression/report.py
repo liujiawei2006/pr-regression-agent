@@ -2,7 +2,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from .agents import Candidate, Mode
+from .agents import Candidate, Mode, RequestDiagnostic
 from .models import RunResult, Status
 from .source import PullRequest
 
@@ -27,6 +27,7 @@ class Report(BaseModel):
     duration_ms: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    requests: list[RequestDiagnostic] = Field(default_factory=list)
 
     def summarize(self) -> Status:
         """优先报告已复现行为，其次报告流程错误或尚未验证的候选。"""
