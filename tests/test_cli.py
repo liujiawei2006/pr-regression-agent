@@ -42,17 +42,14 @@ def app(monkeypatch, tmp_path):
     ("target_assertion_failed", "已复现"), ("pass", "本次未发现"), ("unverified", "待验证"),
 ])
 def test_single_evidence(app, capsys, outcome, status):
-    """验证单会话读取源码后按双版本运行结果输出状态及完整证据。"""
+    """验证单会话只收 diff，并按双版本结果输出状态及完整证据。"""
     model, run = app
-    model.complete.side_effect = [
-        agents.ReadFile(revision="after", path="qa.py"),
-        agents.Findings(candidates=[agents.Candidate(**FINDING, test=TEST)]),
-    ]
+    model.complete.return_value = agents.Findings(candidates=[agents.Candidate(**FINDING, test=TEST)])
     cli.run_pair.return_value = (
         RunResult(outcome="pass", duration_ms=1, detail=""),
         RunResult(outcome=outcome, duration_ms=2, detail="detail"),
     )
-    report = run()
+    report = run("--mode", "single")
     assert status in capsys.readouterr().out
     assert report["status"] == status
     assert (report["before_sha"], report["after_sha"]) == ("a" * 40, "c" * 40)
@@ -61,24 +58,22 @@ def test_single_evidence(app, capsys, outcome, status):
     assert entry["test"] == TEST
     assert (entry["before"]["outcome"], entry["after"]["outcome"]) == ("pass", outcome)
     assert report["input_tokens"] == 10 and report["output_tokens"] == 5
-    assert "source text" in model.complete.call_args.args[0][-1]["content"]
+    model.complete.assert_called_once()
+    assert json.loads(model.complete.call_args.args[0][-1]["content"]) == {"diff": "patch"}
+    agents.read_context.assert_not_called()
     assert cli.run_pair.call_args.kwargs["timeout_s"] == 30
 
 
-def test_single_reads_requested_excerpt(app):
-    """验证单会话从指定行读取最多一百行，超出文件末尾时能获知总行数。"""
+@pytest.mark.parametrize("mode", ["diff", "single", "dual"])
+def test_cli_rejects_source_read(app, mode):
+    """验证正式模式拒绝模型的源码读取请求。"""
     model, run = app
-    agents.read_context.return_value = "\n".join(str(i) for i in range(1, 251))
-    model.complete.side_effect = [
-        agents.ReadExcerpt(path="qa.py", revision="after", start_line=42),
-        agents.ReadExcerpt(path="qa.py", revision="after", start_line=251),
-        agents.Findings(candidates=[]),
-    ]
-    run()
-    messages = model.complete.call_args.args[0]
-    excerpts = [json.loads(m["content"])["file_result"] for m in messages
-                if m["role"] == "user" and "file_result" in json.loads(m["content"])]
-    assert excerpts == ["\n".join(str(i) for i in range(42, 142)), "文件在第 250 行结束"]
+    model.complete.return_value = agents.ReadExcerpt(path="qa.py", revision="after", start_line=42)
+    report = run("--mode", mode)
+    assert report["status"] == "待验证"
+    assert "不支持的请求" in report["reason"]
+    agents.read_context.assert_not_called()
+    cli.run_pair.assert_not_called()
 
 
 @pytest.mark.parametrize(("body", "correctable"), [
@@ -93,7 +88,7 @@ def test_single_wrong_assertion_line(app, body, correctable):
     model.complete.return_value = agents.Findings(candidates=[dict(FINDING, test=test)])
     passed = RunResult(outcome="pass", duration_ms=1, detail="")
     cli.run_pair.return_value = (passed, passed)
-    entry, = run()["candidates"]
+    entry, = run("--mode", "single")["candidates"]
     if correctable:
         assert entry["test"]["assertion_line"] == cli.run_pair.call_args.args[2].assertion_line == 2
     else:
@@ -112,7 +107,7 @@ def test_diff_only(app, findings, status):
 
 
 def test_dual_mixed(app):
-    """验证独立验证会话为原候选分配用例且未验证候选优先于通过。"""
+    """验证默认两阶段流程逐条生成用例，每次只收同一 diff 和当前候选。"""
     model, run = app
     model.complete.side_effect = [
         agents.Findings(candidates=[FINDING, dict(FINDING, line=9)]),
@@ -121,14 +116,19 @@ def test_dual_mixed(app):
     ]
     passed = RunResult(outcome="pass", duration_ms=1, detail="")
     cli.run_pair.return_value = (passed, passed)
-    report = run("--mode", "dual")
+    report = run()
+    assert report["mode"] == "dual"
     assert report["status"] == "待验证"
     assert [c["status"] for c in report["candidates"]] == ["本次未发现", "待验证"]
     first, second, third = model.complete.call_args_list
     assert first.args[0][0] != second.args[0][0]
-    assert "qa.py" in second.args[0][1]["content"]
-    assert second.args[0] is third.args[0]
-    assert json.loads(third.args[0][-2]["content"])["candidate"]["line"] == 9
+    assert json.loads(first.args[0][1]["content"]) == {"diff": "patch"}
+    assert json.loads(second.args[0][1]["content"]) == {"diff": "patch", "candidate": FINDING}
+    assert json.loads(third.args[0][1]["content"]) == {"diff": "patch", "candidate": dict(FINDING, line=9)}
+    assert all(len(call.args[0]) == 2 for call in (first, second, third))
+    assert first.args[1].json_schema() == agents.Findings.model_json_schema()
+    assert second.args[1].json_schema() == agents.Verification.model_json_schema()
+    agents.read_context.assert_not_called()
     cli.run_pair.assert_called_once()
 
 
@@ -169,11 +169,11 @@ def test_model_format_retry(app, monkeypatch, valid_retry):
         for reply, reason in zip(replies, ["length", "stop"])
     ])
     monkeypatch.setattr(agents, "urlopen", transport)
-    report = run()
+    report = run("--mode", "single")
     assert transport.call_count == 2
     assert [r["finish_reason"] for r in report["requests"]] == ["length", "stop"]
     assert report["requests"][0]["validation_error"] == "schema_mismatch"
-    assert report["requests"][0]["invalid_fields"] == ["Findings", "ReadExcerpt"]
+    assert report["requests"][0]["invalid_fields"] == ["$"]
     for request, call in zip(report["requests"], transport.call_args_list):
         sent = json.loads(call.args[0].data)
         assert request["max_tokens"] == sent["max_tokens"]
@@ -205,6 +205,104 @@ def test_model_reply_validation_diagnostic(monkeypatch, content, expected):
     assert request.validation_error == expected
     assert request.finish_reason == "length"
     assert request.invalid_fields == []
+
+
+@pytest.mark.parametrize("scenario", ["empty", "raised_limits", "no_thinking"])
+def test_diff_candidate_retry(app, monkeypatch, scenario):
+    """验证默认额度、截断后的双倍额度和不可分块时的关闭思考顺序。"""
+    _, run = app
+    client = agents.ModelClient("https://api.deepseek.com/chat/completions", "deepseek-flash", "", 144000)
+    monkeypatch.setattr(cli.ModelClient, "from_env", Mock(return_value=client))
+    if scenario == "empty":
+        replies = [('{"candidates":[]}', "stop")]
+    else:
+        replies = [(None, "length")] * (2 if scenario == "no_thinking" else 1)
+        replies.append((json.dumps({"candidates": [FINDING]}), "stop"))
+    transport = Mock(side_effect=[
+        BytesIO(json.dumps({"choices": [{"message": {"content": reply}, "finish_reason": reason}],
+                            "usage": {"prompt_tokens": 20, "completion_tokens": 5}}).encode())
+        for reply, reason in replies
+    ])
+    monkeypatch.setattr(agents, "urlopen", transport)
+    report = run("--mode", "diff")
+    sent = [json.loads(call.args[0].data) for call in transport.call_args_list]
+    assert len(sent) == len(replies)
+    assert client.thinking == "enabled"
+    assert sent[0]["max_tokens"] == 16384
+    if scenario != "empty":
+        assert report["status"] == "待验证" and len(report["candidates"]) == 1
+        assert client.budget == 288000
+        assert all(request["messages"] == sent[0]["messages"] for request in sent)
+        assert all(request["max_tokens"] == 32768 for request in sent[1:])
+        assert sent[1]["thinking"]["type"] == "enabled"
+        assert report["requests"][1]["candidate_trigger"] == "raised_limits"
+        if scenario == "no_thinking":
+            assert sent[2]["thinking"]["type"] == "disabled"
+            assert report["requests"][2]["candidate_stage"] == "no_thinking"
+    else:
+        assert report["status"] == "本次未发现" and not report["candidates"]
+        assert client.budget == 144000
+        assert report["requests"][0]["candidate_count"] == 0
+    assert (report["input_tokens"], report["output_tokens"]) == (20 * len(replies), 5 * len(replies))
+    agents.read_context.assert_not_called()
+
+
+@pytest.mark.parametrize("merge_result", ["stop", "keep_chunks", "no_thinking"])
+def test_diff_candidate_chunks_and_merges(app, monkeypatch, merge_result):
+    """验证汇总采用完整 diff，失败时保留候选或在没有候选时关闭思考。"""
+    _, run = app
+    before, after = cli.checkout_pr.return_value.before_dir, cli.checkout_pr.return_value.after_dir
+    header = "diff --git a/qa.py b/qa.py\n--- a/qa.py\n+++ b/qa.py\n"
+    hunks = ["@@ -2 +2 @@\n-old\n+new\n", "@@ -7 +7 @@\n-a\n+b\n"]
+    other = "diff --git a/bar.py b/bar.py\n--- a/bar.py\n+++ b/bar.py\n@@ -4 +4 @@\n-x\n+y\n"
+    diff = header + "".join(hunks) + other
+    cli.checkout_pr.return_value = RevisionPair("a" * 40, "c" * 40, before, after, diff)
+    client = agents.ModelClient("https://api.deepseek.com/chat/completions", "deepseek-flash", "", 288000,
+                               max_output_tokens=32768)
+    monkeypatch.setattr(cli.ModelClient, "from_env", Mock(return_value=client))
+    finding = json.dumps({"candidates": [FINDING]})
+    replies = [(None, "length"), (finding, "stop"), ('{"candidates":[]}', "stop"),
+               ('{"candidates":[]}', "stop"), (finding, "stop")]
+    if merge_result != "stop":
+        replies[-1] = (None, "length")
+    if merge_result == "no_thinking":
+        replies[1] = (None, "length")
+        replies.append((finding, "stop"))
+    transport = Mock(side_effect=[
+        BytesIO(json.dumps({"choices": [{"message": {"content": content}, "finish_reason": reason}],
+                            "usage": {"prompt_tokens": 20, "completion_tokens": 5}}).encode())
+        for content, reason in replies
+    ])
+    monkeypatch.setattr(agents, "urlopen", transport)
+    report = run("--mode", "diff")
+    assert len(report["candidates"]) == 1
+    sent = [json.loads(call.args[0].data) for call in transport.call_args_list]
+    data = [json.loads(request["messages"][1]["content"]) for request in sent]
+    assert [part["diff"] for part in data[:5]] == [diff, header + hunks[0], header + hunks[1], other, diff]
+    assert [r["candidate_stage"] for r in report["requests"][:5]] == ["full", "chunk", "chunk", "chunk", "merge"]
+    assert all(request["thinking"]["type"] == "enabled" for request in sent[:5])
+    if merge_result == "no_thinking":
+        assert data[4]["chunk_candidates"] == [] and data[4]["unavailable_chunks"] == 1
+        assert data[5] == {"diff": diff}
+        assert sent[5]["messages"] == sent[0]["messages"]
+        assert sent[5]["thinking"]["type"] == "disabled"
+        assert report["requests"][5]["candidate_trigger"] == "merge_failed"
+    else:
+        assert len(sent) == 5
+        assert data[4]["chunk_candidates"] == [FINDING] and data[4]["unavailable_chunks"] == 0
+    agents.read_context.assert_not_called()
+
+
+def test_dual_preserves_test_budget(app, monkeypatch):
+    """验证预算仅够完整候选时，双阶段模式会留出测试额度并报告预算不足。"""
+    _, run = app
+    client = agents.ModelClient("https://api.deepseek.com/chat/completions", "deepseek-flash", "", 64000,
+                               max_output_tokens=32768)
+    monkeypatch.setattr(cli.ModelClient, "from_env", Mock(return_value=client))
+    transport = Mock()
+    monkeypatch.setattr(agents, "urlopen", transport)
+    assert "预算不足" in run()["reason"]
+    transport.assert_not_called()
 
 
 def test_session_can_disable_format_retry(tmp_path):
@@ -248,6 +346,51 @@ def test_candidate_session_reserves_final_output(monkeypatch, tmp_path, final_co
     assert json.loads(final["messages"][-1]["content"]) == {"diff": "patch"}
 
 
+@pytest.mark.parametrize(("allow_read", "read_first"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("last_reply", ['{"candidates":[]}', " "])
+def test_candidate_read_recovery_and_final_request(monkeypatch, tmp_path, last_reply, read_first, allow_read):
+    """验证首次或读后空白时只收尾一次，并保留已取得的片段。"""
+    pair = RevisionPair("a", "b", tmp_path, tmp_path, "patch")
+    client = agents.ModelClient("https://model.example", "fixture", "", 64000)
+    first = '{"revision":"after","path":"qa.py","start_line":1}'
+    replies = [" ", last_reply]
+    if read_first:
+        replies.insert(0, first + '\n{"revision":"after","path":"other.py","start_line":1}')
+    transport = Mock(side_effect=[
+        BytesIO(json.dumps({"choices": [{"message": {"content": reply}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 20, "completion_tokens": 10}}).encode())
+        for reply in replies
+    ])
+    monkeypatch.setattr(agents, "urlopen", transport)
+    read = Mock(return_value="source excerpt")
+    monkeypatch.setattr(agents, "read_context", read)
+    options = dict(excerpt_reads=True, retry_format=False, reserve_final=allow_read, recover_candidate_reads=True)
+    if last_reply.strip():
+        assert agents._session(pair, client, "", {"diff": "patch"}, agents.Findings, allow_read, **options).candidates == []
+    else:
+        with pytest.raises(agents.ReplyFormatError):
+            agents._session(pair, client, "", {"diff": "patch"}, agents.Findings, allow_read, **options)
+    if read_first:
+        read.assert_called_once_with(pair, "after", "qa.py")
+    else:
+        read.assert_not_called()
+    assert transport.call_count == len(replies)
+    messages = json.loads(transport.call_args.args[0].data)["messages"]
+    assert "ReadExcerpt" not in messages[0]["content"]
+    expected = {"file_result": "source excerpt"} if read_first else {"diff": "patch"}
+    assert json.loads(messages[-1]["content"]) == expected
+
+
+@pytest.mark.parametrize("content", [
+    '{"candidates":[]} extra',
+    '{"path":"qa.py","start_line":1,"revision":"latest"} extra',
+    '{"path":"qa.py","start_line":true,"revision":"after"} extra',
+])
+def test_recover_excerpt_rejects_other_objects(content):
+    """验证候选列表和字段无效的读取对象都无法通过读取恢复路径。"""
+    assert agents._recover_excerpt(agents.ReplyFormatError("invalid", content=content)) is None
+
+
 @pytest.mark.parametrize(("budget", "expected_limit"), [(1000, 932), (64000, 8192)])
 def test_disabled_thinking_transport_failure(monkeypatch, budget, expected_limit):
     """验证传输失败时仍记录思考开关、配置与预算共同决定的额度以及缺失的服务端数据。"""
@@ -276,7 +419,7 @@ def test_reproduced_takes_priority(app):
         RunResult(outcome="pass", duration_ms=1, detail=""),
         RunResult(outcome="target_assertion_failed", duration_ms=1, detail="test_case.py:2"),
     )
-    report = run()
+    report = run("--mode", "single")
     assert report["status"] == "已复现"
     assert [entry["status"] for entry in report["candidates"]] == ["待验证", "已复现"]
 
@@ -313,16 +456,18 @@ def test_sample_pipeline(tmp_path, monkeypatch, version, status, outcome):
     monkeypatch.setenv("PR_MODEL_URL", "https://model.example/chat/completions")
     monkeypatch.setenv("PR_MODEL_NAME", "fixture")
     monkeypatch.delenv("PR_MODEL_KEY", raising=False)
-    monkeypatch.setenv("PR_TOKEN_BUDGET", "64000")
+    monkeypatch.setenv("PR_TOKEN_BUDGET", "288000")
     test = {
         "source": (examples / "test_empty_retrieval.py").read_text(encoding="utf-8"),
         "node_id": "test_case.py::test_empty_retrieval_explains_why_it_cannot_answer",
         "assertion_line": 5,
     }
-    reply = {"candidates": [dict(FINDING, test=test)]}
-    envelope = {"choices": [{"message": {"content": json.dumps(reply)}}],
-                "usage": {"prompt_tokens": 180, "completion_tokens": 90}}
-    monkeypatch.setattr(agents, "urlopen", Mock(return_value=BytesIO(json.dumps(envelope).encode())))
+    replies = [{"candidates": [FINDING]}, {"test": test}]
+    responses = [BytesIO(json.dumps({
+        "choices": [{"message": {"content": json.dumps(reply)}}],
+        "usage": {"prompt_tokens": 180, "completion_tokens": 90},
+    }).encode()) for reply in replies]
+    monkeypatch.setattr(agents, "urlopen", Mock(side_effect=responses))
     output = tmp_path / "report.json"
     assert cli.main(["https://github.com/owner/repo/pull/1", "--output", str(output)]) == 0
     report = json.loads(output.read_text(encoding="utf-8"))
@@ -331,4 +476,5 @@ def test_sample_pipeline(tmp_path, monkeypatch, version, status, outcome):
     evidence, = report["candidates"]
     assert evidence["before"]["outcome"] == "pass" and evidence["after"]["outcome"] == outcome
     assert evidence["test"] == test
-    assert (report["input_tokens"], report["output_tokens"]) == (180, 90)
+    assert report["mode"] == "dual"
+    assert (report["input_tokens"], report["output_tokens"]) == (360, 180)

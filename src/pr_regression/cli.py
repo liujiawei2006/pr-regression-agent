@@ -61,7 +61,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """审查一个 GitHub PR 并写出报告，报告写入成功时返回零。"""
     parser = argparse.ArgumentParser(description="验证 Python PR 的功能回归")
     parser.add_argument("url", metavar="PR_URL")
-    parser.add_argument("--mode", choices=("diff", "single", "dual"), default="single")
+    parser.add_argument("--mode", choices=("diff", "single", "dual"), default="dual")
     parser.add_argument("--image", default="pr-regression-test")
     parser.add_argument("--output", type=Path, default=Path("report.json"))
     args = parser.parse_args(argv)

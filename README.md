@@ -19,7 +19,13 @@ docker build -t pr-regression-test -f docker/Dockerfile .
 
 ### 2. 配置模型
 
-直连 DeepSeek 官方 API 时默认开启思考模式，重试沿用当前设置。可将 `PR_DEEPSEEK_THINKING` 设为 `disabled` 做关闭思考的对照。JSON 报告的 `requests` 按发送顺序记录模型名、实际思考设置、输出上限、结束原因及用量。先在宿主环境配置 `DEEPSEEK_API_KEY`，然后在运行 CLI 的同一 PowerShell 会话执行以下命令。
+`diff` 和 `dual` 的候选阶段采用三级策略。
+
+1. 使用完整 diff 和完整候选提示词，默认单次输出上限为 16,384 Token、每个 PR 总预算为 144,000 Token。候选回复截断时，在同一个 PR 内将默认额度分别提高到 32,768 和 288,000 Token，用完整 diff 重试一次。有效空列表直接结束，格式错误或超时可按原设置重试一次。
+2. 提额后仍截断时按文件或完整 hunk 分块，再用完整 diff 和分块候选汇总跨文件影响。汇总请求失败时，保留已通过校验的分块候选并去重。
+3. 截断后无法分块，或分块与汇总未能交付候选且分析尚未完成时，若直连 DeepSeek 且本轮开启了思考，便用原完整 diff 和提示词关闭思考再请求一次。
+
+分块与汇总使用扣除第三级和测试生成预留后的预算。`dual` 预留一条测试生成请求的估算额度。直连 DeepSeek 官方 API 默认开启思考模式，可设 `PR_DEEPSEEK_THINKING=disabled` 关闭。JSON 报告的 `requests` 记录阶段、触发原因、是否返回有效候选列表、实际思考设置、结束原因和 Token 用量。先在宿主环境配置 `DEEPSEEK_API_KEY`，然后在运行 CLI 的同一 PowerShell 会话执行以下命令。
 
 ```powershell
 $env:PR_MODEL_URL = 'https://api.deepseek.com/chat/completions'
@@ -32,24 +38,24 @@ $env:PR_MODEL_KEY = $env:DEEPSEEK_API_KEY
 | `PR_MODEL_URL` | 完整的 HTTPS Chat Completions 地址，包含接口路径 |
 | `PR_MODEL_NAME` | 模型名称 |
 | `PR_MODEL_KEY` | 模型服务的 Bearer 凭证，按服务要求配置 |
-| `PR_TOKEN_BUDGET` | 单个 PR 在单种模式下的输入与输出总预算，默认 `64000`。双 Agent 的两个会话共享这份预算 |
-| `PR_MAX_OUTPUT_TOKENS` | 单次请求的输出上限，默认 `4096`。总预算不足时自动缩小。 |
+| `PR_TOKEN_BUDGET` | 单个 PR 的输入与输出总预算，默认 `144000`。候选截断时可提高到 `288000`，已用 Token 继续计入。自定义额度保留 |
+| `PR_MAX_OUTPUT_TOKENS` | 单次请求的输出上限，默认 `16384`。候选截断时可提高到 `32768`。自定义额度保留 |
 
-模型服务需返回 JSON 对象，并提供 `usage.prompt_tokens` 和 `usage.completion_tokens`。请求包含 PR diff，工具模式还会按需发送从固定快照读取的源码。模型调用按服务商规则计费。
+模型服务需返回 JSON 对象，并提供 `usage.prompt_tokens` 和 `usage.completion_tokens`。审查请求的代码输入只有 PR diff。模型调用按服务商规则计费。
 
 ### 3. 审查一个 PR
 
 下面用教务 RAG 的全角数字归一化回归样例演示。
 
 ```powershell
-pr-regression-agent https://github.com/liujiawei2006/academic-affairs-qa/pull/1 --mode single --output report.json
+pr-regression-agent https://github.com/liujiawei2006/academic-affairs-qa/pull/1 --output report.json
 ```
 
 | 模式 | 模型能看到什么 | 输出 |
 | --- | --- | --- |
 | `diff` | PR diff | 回归候选，有候选时标为「待验证」 |
-| `single`（默认） | PR diff 和按需读取的快照文件 | 同一会话定位候选、生成测试，随后由 Docker 验证 |
-| `dual` | PR diff 和按需读取的快照文件 | 审查会话定位候选，验证会话逐条编写测试，随后由 Docker 验证 |
+| `single` | PR diff | 同一会话定位候选、生成测试，随后由 Docker 验证 |
+| `dual`（默认） | 候选阶段使用 PR diff，测试阶段使用同一 diff 和当前候选 | 先定位候选，再为每条候选开启独立会话编写测试，随后由 Docker 验证 |
 
 `--image` 默认使用 `pr-regression-test`，`--output` 默认写入 `report.json`。用 `pr-regression-agent --help` 查看参数。退出码 `0` 表示报告已写入，审查结论见报告的 `status`，流程错误见 `reason`。
 
@@ -67,7 +73,7 @@ flowchart LR
 ```
 
 1. **固定提交。** 从 GitHub API 获取 base 和 head。旧版取二者的共同祖先，新版取 PR head。获取 Git 对象时再次校验 head，变化时将原因写入报告。
-2. **生成测试。** 模型给出候选的文件位置、触发条件和预期行为。工具模式可读取固定快照内的文件，并为每条候选生成一个 pytest 用例。
+2. **生成测试。** 模型根据 diff 给出候选的文件位置、触发条件和预期行为。默认流程为每条候选单独生成 pytest 用例。
 3. **验证行为。** 两个容器使用同一镜像和同一份用例，分别挂载对应版本的源码。容器断网运行，源码和测试只读挂载，每版限时 30 秒。
 4. **保存证据。** JSON 记录 `before_sha`、`after_sha`、候选位置、用例源码、pytest 节点 ID、目标断言行、两版运行结果、耗时和 Token 用量。
 
@@ -91,7 +97,7 @@ python evaluation/run.py --cases evaluation/cases.json
 
 ### DeepSeek 实测（2026-11-24）
 
-使用 DeepSeek 官方 `deepseek-flash` 非思考模式。每种模式覆盖相同的三个教务 RAG 草稿 PR，每个 PR × 模式预算为 64,000 Token。双 Agent 交接修正后三个 `dual` 样例重新运行，`diff` 和 `single` 沿用相同模型配置的先前报告。
+以下为调整默认流程前的历史数据。使用 DeepSeek 官方 `deepseek-flash` 非思考模式。每种模式覆盖相同的三个教务 RAG 草稿 PR，每个 PR × 模式预算为 64,000 Token。双 Agent 交接修正后三个 `dual` 样例重新运行，`diff` 和 `single` 沿用相同模型配置的先前报告。
 
 | 样例 | 人工标签 |
 | --- | --- |
