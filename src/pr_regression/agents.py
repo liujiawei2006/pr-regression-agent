@@ -9,11 +9,17 @@ from urllib.request import Request, urlopen
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from .models import TestCase
+from .models import RunResult, TestCase
 from .source import RevisionPair, SourceError, read_context
 
 Mode = Literal["diff", "single", "dual"]
 CandidateStage = Literal["full", "chunk", "merge", "no_thinking"]
+DEEPSEEK_ENDPOINTS = {
+    "https://api.deepseek.com/chat/completions",
+    "https://api.deepseek.com/v1/chat/completions",
+}
+FLASH_MAX_OUTPUT = 393_216
+FLASH_PR_BUDGET = 1_048_576
 DEFAULT_OUTPUT_TOKENS = 16_384
 DEFAULT_PR_TOKEN_BUDGET = 144_000
 SYSTEM_PREFIX = (
@@ -48,7 +54,35 @@ class Verification(BaseModel):
     test: TestCase | None
 
 
-FinalReply = TypeVar("FinalReply", Findings, Verification)
+class Refinement(Verification):
+    same_value: str
+    changed_condition: str
+
+
+class Exploration(BaseModel):
+    same_value: str
+    scenarios: list[str] = Field(max_length=5)
+
+
+class Variant(Verification):
+    scenario_id: int = Field(ge=1, le=5)
+
+
+class Variants(BaseModel):
+    variants: list[Variant] = Field(max_length=3)
+
+
+FinalReply = TypeVar("FinalReply", Findings, Verification, Exploration, Variants)
+
+TEST_RULES = (
+    "测试文件为 test_case.py，node_id 使用 test_case.py::函数名，"
+    "目标函数末尾使用一条 assert 检查契约，assertion_line 为该行从 1 开始的行号。"
+    "验证测试框架或 CLI 的退出行为时，在外层测试中用 sys.executable 和 subprocess.run 运行临时脚本，"
+    "捕获退出码和输出，用目标 assert 检查旧版应满足的行为，并在断言失败时显示子进程输出。"
+    "用多行字符串生成 Python 子脚本时优先使用原始字符串，正确处理嵌套引号、换行符和反斜杠转义，"
+    "提交前检查展开后的脚本能否被 Python 正常解析。"
+    "无法验证时用 null。"
+)
 
 
 class ModelError(Exception):
@@ -111,8 +145,11 @@ class ModelClient:
         name = os.getenv("PR_MODEL_NAME", "")
         if not endpoint.startswith("https://") or not name:
             raise ModelError("请配置 HTTPS 地址 PR_MODEL_URL 和模型 PR_MODEL_NAME")
+        flash = name == "deepseek-flash" and endpoint.rstrip("/") in DEEPSEEK_ENDPOINTS
+        default_budget = FLASH_PR_BUDGET if flash else DEFAULT_PR_TOKEN_BUDGET
+        default_output = FLASH_MAX_OUTPUT if flash else DEFAULT_OUTPUT_TOKENS
         try:
-            budget = int(os.getenv("PR_TOKEN_BUDGET", str(DEFAULT_PR_TOKEN_BUDGET)))
+            budget = int(os.getenv("PR_TOKEN_BUDGET", str(default_budget)))
         except ValueError as error:
             raise ModelError("PR_TOKEN_BUDGET 需要正整数") from error
         if budget < 1:
@@ -121,11 +158,13 @@ class ModelClient:
         if thinking not in ("enabled", "disabled"):
             raise ModelError("PR_DEEPSEEK_THINKING 需要 enabled 或 disabled")
         try:
-            max_output = int(os.getenv("PR_MAX_OUTPUT_TOKENS", str(DEFAULT_OUTPUT_TOKENS)))
+            max_output = int(os.getenv("PR_MAX_OUTPUT_TOKENS", str(default_output)))
         except ValueError as error:
             raise ModelError("PR_MAX_OUTPUT_TOKENS 需要正整数") from error
         if max_output < 1:
             raise ModelError("PR_MAX_OUTPUT_TOKENS 需要正整数")
+        if flash:
+            max_output = min(max_output, FLASH_MAX_OUTPUT)
         return cls(endpoint, name, os.getenv("PR_MODEL_KEY", ""), budget,
                    thinking=thinking, max_output_tokens=max_output)
 
@@ -144,15 +183,15 @@ class ModelClient:
             raise ModelError("模型 Token 预算不足")
         payload = {"model": self.name, "messages": messages, "max_tokens": limit,
                    "response_format": {"type": "json_object"}}
-        if self.endpoint.rstrip("/") in {
-            "https://api.deepseek.com/chat/completions",
-            "https://api.deepseek.com/v1/chat/completions",
-        }:
+        if self.endpoint.rstrip("/") in DEEPSEEK_ENDPOINTS:
             payload["thinking"] = {"type": thinking or self.thinking}
         headers = {"Content-Type": "application/json"}
         request = Request(self.endpoint, data=json.dumps(payload).encode(), headers=headers)
         if self.key:
             request.add_unredirected_header("Authorization", f"Bearer {self.key}")
+        if self.name == "deepseek-flash" and self.endpoint.rstrip("/") in DEEPSEEK_ENDPOINTS:
+            # 思考与正文共享输出额度，非流式连接需要等待整个回复。
+            timeout_s = max(timeout_s, 600)
         diagnostic = RequestDiagnostic(model=self.name, max_tokens=limit,
                                        thinking=payload.get("thinking", {}).get("type"))
         self.requests.append(diagnostic)
@@ -320,7 +359,7 @@ def _diff_chunks(diff: str) -> list[str]:
 
 
 def _candidate_findings(model: ModelClient, instruction: str, data: dict, *, reserve_test: bool) -> Findings:
-    """按完整分析提额、分块和关闭思考三级处理候选截断。"""
+    """处理候选截断，直连 Flash 分块时沿用原思考配置和预算。"""
     schema = TypeAdapter(Findings)
     suffix = "返回对象本身，顶层不要用类型名称包装。" + json.dumps(schema.json_schema(), ensure_ascii=False)
     def prepare(payload: dict, guidance: str = "") -> list[dict[str, str]]:
@@ -330,17 +369,23 @@ def _candidate_findings(model: ModelClient, instruction: str, data: dict, *, res
 
     messages = prepare(data)
     full_input_budget = _input_reservation(messages)
+    flash = model.name == "deepseek-flash" and model.endpoint.rstrip("/") in DEEPSEEK_ENDPOINTS
+    adaptive = flash and model.max_output_tokens == FLASH_MAX_OUTPUT
 
     def request(prompt: list[dict[str, str]], stage: CandidateStage, trigger: str,
                 reserve: int = 0) -> Findings:
         """在保留后续额度的前提下请求一次，并拒绝截断的候选列表。"""
-        # 提额后，测试生成也按新的单次上限预留预算。
-        test_budget = full_input_budget + model.max_output_tokens if reserve_test else 0
-        if model.available_output(prompt) - test_budget - reserve < model.max_output_tokens:
+        # Flash 的最大输出很大，分块和汇总按剩余预算限流，避免预留多个最大请求后无法发起分块。
+        reserved_output = DEFAULT_OUTPUT_TOKENS if adaptive else model.max_output_tokens
+        test_budget = full_input_budget + reserved_output if reserve_test else 0
+        available = model.available_output(prompt) - test_budget - reserve
+        if available < (1 if adaptive else model.max_output_tokens):
             raise ModelError("模型 Token 预算不足，无法执行完整候选分析")
         request_count = len(model.requests)
         try:
             options = {"thinking": "disabled"} if stage == "no_thinking" else {}
+            if adaptive:
+                options["output_cap"] = min(available, model.max_output_tokens)
             findings = model.complete(prompt, schema, timeout_s=600, **options)
         except ReplyFormatError as error:
             if len(model.requests) > request_count and model.requests[-1].finish_reason == "length":
@@ -375,7 +420,7 @@ def _candidate_findings(model: ModelClient, instruction: str, data: dict, *, res
         last_error: ModelError = error
 
     # 客户端仅服务当前 PR，已用 Token 保留在新的总预算中。
-    if model.budget == DEFAULT_PR_TOKEN_BUDGET or model.max_output_tokens == DEFAULT_OUTPUT_TOKENS:
+    if not flash and (model.budget == DEFAULT_PR_TOKEN_BUDGET or model.max_output_tokens == DEFAULT_OUTPUT_TOKENS):
         if model.budget == DEFAULT_PR_TOKEN_BUDGET:
             model.budget *= 2
         if model.max_output_tokens == DEFAULT_OUTPUT_TOKENS:
@@ -385,7 +430,8 @@ def _candidate_findings(model: ModelClient, instruction: str, data: dict, *, res
         except CandidateTruncated as error:
             last_error = error
 
-    can_disable = len(model.requests) > first_request and model.requests[first_request].thinking == "enabled"
+    can_disable = (not flash and len(model.requests) > first_request
+                   and model.requests[first_request].thinking == "enabled")
     # 分块预算只使用扣除测试、一轮汇总及第三级完整请求后的余额。
     reserve_fallback = full_input_budget + model.max_output_tokens if can_disable else 0
     chunks = _diff_chunks(data["diff"])
@@ -400,7 +446,8 @@ def _candidate_findings(model: ModelClient, instruction: str, data: dict, *, res
     for chunk in chunks:
         draft = prepare({**data, "chunk_candidates": [c.model_dump(exclude={"test"}) for c in collected],
                          "unavailable_chunks": len(chunks)}, merge)
-        reserve_merge = _input_reservation(draft) + model.max_output_tokens
+        merge_output = DEFAULT_OUTPUT_TOKENS if adaptive else model.max_output_tokens
+        reserve_merge = _input_reservation(draft) + merge_output
         prompt = prepare({"diff": chunk}, "这是完整 diff 的一部分。分析本块的行为变化、调用者和相关契约。" + focus)
         try:
             collected.extend(request(prompt, "chunk", "length", reserve_merge + reserve_fallback).candidates)
@@ -429,8 +476,7 @@ def _candidate_findings(model: ModelClient, instruction: str, data: dict, *, res
 
 def review(pair: RevisionPair, mode: Mode, model: ModelClient) -> list[Candidate]:
     """仅用 PR diff 定位回归候选，并按模式生成双版本验证用例。"""
-    test_rules = ("测试文件为 test_case.py，node_id 使用 test_case.py::函数名，"
-                  "assertion_line 为从 1 开始的目标 assert 行号。无法验证时用 null。")
+    test_rules = TEST_RULES
     data = {"diff": pair.diff}
     instruction = '逐个列出可疑行为，未发现候选时返回 {"candidates":[]}。'
     instruction += (
@@ -469,3 +515,48 @@ def review(pair: RevisionPair, mode: Mode, model: ModelClient) -> list[Candidate
                               data, Verification, allow_read=False)
             candidate.test = result.test
     return candidates
+
+
+def enumerate_scenarios(pair: RevisionPair, candidate: Candidate, before: RunResult,
+                        after: RunResult, model: ModelClient) -> Exploration:
+    """结合双版本结果，从当前候选枚举最多五种不同的公开使用方式。"""
+    if after.outcome == "target_assertion_failed":
+        context = (
+            "原用例在旧版通过，新版在目标断言失败。根据已有证据探索同一改动影响的其他使用场景。"
+            "区分实际观察到的失败和推测的原因，优先考虑让关键变量产生不同取值的公开用法，"
+            "或同一改动影响的其他调用者。不要只换名称或复述已复现的场景。"
+        )
+    else:
+        context = "原用例在两版均通过。"
+    instruction = context + (
+        "只探索当前候选的使用场景，先不要写测试。"
+        "在 same_value 中引用 diff 解释改动依赖的假设、关键变量及原用例覆盖的取值。"
+        "从调用者可选择的输入、对象构造、声明形式或调用顺序中，找出能改变关键变量的条件。"
+        "在 scenarios 按相关性列出最多五种互不等价且区别于原用例的合法公开用法。"
+        "每项写出具体调用或声明、它如何到达改动行、取值可能如何变化以及调用者可观察的结果。"
+        "优先覆盖不同取值或执行路径。允许保留待实测的推测，不能因尚未证实会失败就排除该用法。"
+        "不得替换私有实现、伪造内部状态或改动被测源码。无合适用法时返回空数组并说明原因。"
+    )
+    data = {"diff": pair.diff, "candidate": candidate.model_dump(include={
+        "path", "line", "trigger", "expected", "suspected"}),
+        "test": candidate.test.model_dump(),
+        "before": before.model_dump(), "after": after.model_dump()}
+    return _session(pair, model, instruction, data, Exploration, allow_read=False, retry_format=False)
+
+
+def generate_variants(pair: RevisionPair, candidate: Candidate, scenarios: list[str],
+                      model: ModelClient) -> Variants:
+    """从已枚举的场景中选择最多三个，批量生成独立的最小测试。"""
+    instruction = (
+        "从 scenarios 中选最多三个最能改变关键变量且路径不同的场景，scenario_id 使用给出的编号。"
+        "每个编号只用一次，每条变体都从原用例出发，只改变所选使用条件。"
+        "在真正运行的代码中实现该调用，逐条核对实际执行路径，不能只改测试名、文件名或注释。"
+        "保留原有公开行为契约和目标断言的含义，每条用例可单独执行。"
+        "不得修改被测源码、伪造内部状态、替换私有方法或改变预期来制造失败。"
+        "无法构造的场景可跳过，均无法构造时返回空数组。"
+    ) + TEST_RULES
+    data = {"diff": pair.diff, "candidate": candidate.model_dump(include={
+        "path", "line", "trigger", "expected", "suspected"}),
+        "test": candidate.test.model_dump(),
+        "scenarios": dict(enumerate(scenarios, start=1))}
+    return _session(pair, model, instruction, data, Variants, allow_read=False, retry_format=False)

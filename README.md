@@ -19,7 +19,9 @@ docker build -t pr-regression-test -f docker/Dockerfile .
 
 ### 2. 配置模型
 
-`diff` 和 `dual` 的候选阶段采用三级策略。
+直连官方 `deepseek-flash` 默认开启思考，单次输出上限为 393,216 Token，每个 PR 的默认总预算为 1,048,576 Token。所有阶段共用总预算，按实际用量计费。候选截断后尝试分块与汇总，全程沿用指定的思考模式。可通过环境变量降低额度。[DeepSeek 参数说明](https://api-docs.deepseek.com/api/create-chat-completion/)
+
+其他模型的 `diff` 和 `dual` 候选阶段采用以下策略。
 
 1. 使用完整 diff 和完整候选提示词，默认单次输出上限为 16,384 Token、每个 PR 总预算为 144,000 Token。候选回复截断时，在同一个 PR 内将默认额度分别提高到 32,768 和 288,000 Token，用完整 diff 重试一次。有效空列表直接结束，格式错误或超时可按原设置重试一次。
 2. 提额后仍截断时按文件或完整 hunk 分块，再用完整 diff 和分块候选汇总跨文件影响。汇总请求失败时，保留已通过校验的分块候选并去重。
@@ -30,6 +32,9 @@ docker build -t pr-regression-test -f docker/Dockerfile .
 ```powershell
 $env:PR_MODEL_URL = 'https://api.deepseek.com/chat/completions'
 $env:PR_MODEL_NAME = 'deepseek-flash'
+$env:PR_DEEPSEEK_THINKING = 'enabled'
+$env:PR_MAX_OUTPUT_TOKENS = '393216'
+$env:PR_TOKEN_BUDGET = '1048576'
 $env:PR_MODEL_KEY = $env:DEEPSEEK_API_KEY
 ```
 
@@ -38,8 +43,8 @@ $env:PR_MODEL_KEY = $env:DEEPSEEK_API_KEY
 | `PR_MODEL_URL` | 完整的 HTTPS Chat Completions 地址，包含接口路径 |
 | `PR_MODEL_NAME` | 模型名称 |
 | `PR_MODEL_KEY` | 模型服务的 Bearer 凭证，按服务要求配置 |
-| `PR_TOKEN_BUDGET` | 单个 PR 的输入与输出总预算，默认 `144000`。候选截断时可提高到 `288000`，已用 Token 继续计入。自定义额度保留 |
-| `PR_MAX_OUTPUT_TOKENS` | 单次请求的输出上限，默认 `16384`。候选截断时可提高到 `32768`。自定义额度保留 |
+| `PR_TOKEN_BUDGET` | 单个 PR 的输入与输出总预算，官方 Flash 默认 `1048576`，其他模型默认 `144000`。候选截断时可提高到 `288000`，已用 Token 继续计入。自定义额度保留 |
+| `PR_MAX_OUTPUT_TOKENS` | 单次请求的输出上限，官方 Flash 默认 `393216`，其他模型默认 `16384`。候选截断时可提高到 `32768`。自定义额度保留 |
 
 模型服务需返回 JSON 对象，并提供 `usage.prompt_tokens` 和 `usage.completion_tokens`。审查请求的代码输入只有 PR diff。模型调用按服务商规则计费。
 
@@ -76,6 +81,12 @@ flowchart LR
 2. **生成测试。** 模型根据 diff 给出候选的文件位置、触发条件和预期行为。默认流程为每条候选单独生成 pytest 用例。
 3. **验证行为。** 两个容器使用同一镜像和同一份用例，分别挂载对应版本的源码。容器断网运行，源码和测试只读挂载，每版限时 30 秒。
 4. **保存证据。** JSON 记录 `before_sha`、`after_sha`、候选位置、用例源码、pytest 节点 ID、目标断言行、两版运行结果、耗时和 Token 用量。
+
+`dual` 模式默认只对首次两版均通过的候选追加探索。第一次请求结合原调用、两版结果和 diff 枚举最多五种公开使用场景，第二次请求从中选取最多三个，批量生成独立的 pytest 用例。场景为空时跳过第二次请求。各变体在两版分别执行一次，结果不再触发探索。
+
+可在 `dual` 命令后加 `--explore-related` 开启关联探索。每个 PR 按候选顺序选择首个原始用例旧版通过、新版目标断言失败的候选，等常规验证完成后再使用剩余预算，最多追加两次模型请求和三组双版本验证。报告的 `explore_related` 记录开关，来源候选保留原用例和判定，关联场景及验证结果分别写入该候选的 `exploration` 和 `variant_attempts`。即使追加请求失败，原始复现证据仍保留，错误记入 `retry_error`。
+
+对于首次双通过的候选，报告中的 `exploration` 保存原调用分析和场景，`variant_attempts` 保存逐条验证结果。顶层优先展示已复现的变体，其次为待验证，最后为两版通过。`initial_attempt` 保留首次证据，`refinement` 记录选中条件和测试。没有可执行变体时保留原结果，模型错误、编号错误和重复用例记入 `retry_error`。
 
 | 结论 | 判定条件 |
 | --- | --- |

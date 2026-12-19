@@ -2,22 +2,30 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from .agents import Candidate, Mode, RequestDiagnostic
+from .agents import Candidate, Exploration, Mode, Refinement, RequestDiagnostic
 from .models import RunResult, Status
 from .source import PullRequest
+from .validation import Validation
 
 
 class Evidence(Candidate):
+    validation: Validation | None = None
     status: Status = "待验证"
     reason: str = ""
     before: RunResult | None = None
     after: RunResult | None = None
+    initial_attempt: "Evidence | None" = None
+    refinement: Refinement | None = None
+    retry_error: str = ""
+    exploration: Exploration | None = None
+    variant_attempts: list["Evidence"] = Field(default_factory=list)
 
 
 class Report(BaseModel):
     url: str
     mode: Mode
     image: str
+    explore_related: bool = False
     status: Status = "待验证"
     reason: str = ""
     pr: PullRequest | None = None
