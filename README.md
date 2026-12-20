@@ -2,7 +2,32 @@
 
 用可复跑的测试验证 Python PR 是否破坏了已有行为。输入一个 GitHub PR 链接，工具会固定改动前后的 Git 提交，让模型分析代码改动，并在两个独立的 Docker 容器中运行同一份 pytest 用例。只有**旧版通过、新版在指定断言失败**，报告才会标为「已复现」。
 
-当前面向可公开读取的 GitHub PR，适合依赖能预装到同一测试镜像的 Python 项目。
+当前面向可公开读取的 GitHub PR，适合依赖能预装到同一测试镜像的 Python 项目。默认双阶段模式根据执行结果动态选择后续验证，通过场景枚举、测试变体生成和确定性语法修复扩大验证范围。
+
+## 真实 PR 实测
+
+### Click · 独立重复性实验
+
+同一个 PR 从零审查三次，能否重复复现已知回归？在两个 Click 开发案例上，Agent 各有两次提出了相关候选，各有一次用生成的 pytest 复现了目标故障。
+
+| 上游 PR 与目标故障 | 提出目标候选 | 新版执行到目标操作 | 双版本确认目标回归 |
+| --- | ---: | ---: | ---: |
+| [Click #2563](https://github.com/pallets/click/pull/2563) · 使用自定义 `Option` 子类时，`--help` 意外要求参数 | 2/3 | 1/3 | 1/3 |
+| [Click #2934](https://github.com/pallets/click/pull/2934) · 普通命令逐行读完标准输入后异常退出 | 2/3 | 2/3 | 1/3 |
+
+每次仅凭 diff 生成候选，再逐条生成测试。两次空白回复均计入分母。只有旧版通过、新版在指定断言失败且症状吻合才计入最后一列。逐轮报告、生成用例和命令输出保存在本地 `evaluation/click/`。
+
+### pytest · 场景探索与自动修复实验
+
+[pytest #11780](https://github.com/pytest-dev/pytest/pull/11780) 调整了 xUnit fixture 的注册方式。围绕该 PR 进行了场景探索、自动语法修复和关联场景验证实验。
+
+| 实验 | 输入及设置 | 实测结果 |
+| --- | --- | --- |
+| 从零独立运行 | 仅输入 diff，Flash 开启思考，独立运行 3 次 | 5 条候选中有 4 条取得旧版通过、新版目标断言失败的证据，覆盖全部 3 轮。发现嵌套测试类初始化异常，预设静态方法回归命中 0/3 轮 |
+| 语法自动修复回放 | 固定此前生成的 3 条存在内嵌脚本语法错误的用例 | 3/3 自动修复，零额外模型调用，1 条取得预设目标回归证据 |
+| 关联场景探索 | 从一条已复现候选出发生成 3 个关联变体，再独立回放 | 3/3 旧版通过、新版目标断言失败，其中一条通过调用记录发现外层初始化遗漏、内层初始化重复 |
+
+从零实验的总消耗为 228,754 Token。自动修复与关联场景实验使用历史候选或已生成用例，单独计算验证结果。上述 PR 均用于项目开发或调优，尚需在未参与调优的 PR 上评估检出率、误报率和关联探索的增量收益。原始报告与运行日志保存在本地实验目录。
 
 ## 快速开始
 
@@ -43,10 +68,11 @@ $env:PR_MODEL_KEY = $env:DEEPSEEK_API_KEY
 | `PR_MODEL_URL` | 完整的 HTTPS Chat Completions 地址，包含接口路径 |
 | `PR_MODEL_NAME` | 模型名称 |
 | `PR_MODEL_KEY` | 模型服务的 Bearer 凭证，按服务要求配置 |
-| `PR_TOKEN_BUDGET` | 单个 PR 的输入与输出总预算，官方 Flash 默认 `1048576`，其他模型默认 `144000`。候选截断时可提高到 `288000`，已用 Token 继续计入。自定义额度保留 |
-| `PR_MAX_OUTPUT_TOKENS` | 单次请求的输出上限，官方 Flash 默认 `393216`，其他模型默认 `16384`。候选截断时可提高到 `32768`。自定义额度保留 |
+| `PR_DEEPSEEK_THINKING` | 直连 DeepSeek 时的思考模式，默认 `enabled`，可显式设为 `disabled` |
+| `PR_TOKEN_BUDGET` | 单个 PR 的输入与输出总预算，官方 Flash 默认 `1048576`，其他模型默认 `144000`。非 Flash 的默认额度遇候选截断时可提高到 `288000` |
+| `PR_MAX_OUTPUT_TOKENS` | 单次请求的输出上限，官方 Flash 默认 `393216`，其他模型默认 `16384`。非 Flash 的默认上限遇候选截断时可提高到 `32768`，实际请求受剩余总预算约束 |
 
-模型服务需返回 JSON 对象，并提供 `usage.prompt_tokens` 和 `usage.completion_tokens`。审查请求的代码输入只有 PR diff。模型调用按服务商规则计费。
+模型服务需返回 JSON 对象，并提供 `usage.prompt_tokens` 和 `usage.completion_tokens`。默认审查流程中的目标项目源码上下文来自 PR diff，探索阶段追加生成的测试代码和既有执行结果。模型调用按服务商规则计费。
 
 ### 3. 审查一个 PR
 
@@ -60,29 +86,55 @@ pr-regression-agent https://github.com/liujiawei2006/academic-affairs-qa/pull/1 
 | --- | --- | --- |
 | `diff` | PR diff | 回归候选，有候选时标为「待验证」 |
 | `single` | PR diff | 同一会话定位候选、生成测试，随后由 Docker 验证 |
-| `dual`（默认） | 候选阶段使用 PR diff，测试阶段使用同一 diff 和当前候选 | 先定位候选，再为每条候选开启独立会话编写测试，随后由 Docker 验证 |
+| `dual`（默认） | 候选阶段使用 PR diff，测试阶段使用同一 diff 和当前候选，探索阶段追加原用例及两版结果 | 逐条生成测试并验证，根据执行反馈追加场景探索 |
+
+在默认双阶段模式基础上，可选择对已复现的候选追加一轮关联场景探索。
+
+```powershell
+pr-regression-agent https://github.com/liujiawei2006/academic-affairs-qa/pull/1 --mode dual --explore-related --output report.json
+```
 
 `--image` 默认使用 `pr-regression-test`，`--output` 默认写入 `report.json`。用 `pr-regression-agent --help` 查看参数。退出码 `0` 表示报告已写入，审查结论见报告的 `status`，流程错误见 `reason`。
 
 ## 工作流程与判定
 
 ```mermaid
-flowchart LR
+flowchart TD
     PR["GitHub PR"] --> S["固定旧版与新版 SHA"]
-    S --> A["模型审查 diff"]
-    S --> V["Docker 双版本执行"]
-    A -->|single / dual 生成 pytest| V
-    A -->|diff 输出候选| R["终端摘要与 JSON 报告"]
-    V --> J["核对 pytest 结果与目标断言"]
-    J --> R
+    S --> A["模型分析 diff，定位候选"]
+    A -->|diff| R["结构化 JSON 报告"]
+    A -->|single / dual| B["生成 pytest 用例"]
+    B --> C["语法预检与有限自动修复"]
+    C -->|通过| D["首次 Docker 双版本验证"]
+    C -->|无法通过预检| R
+    D --> E{"结果判定"}
+    E -->|两版通过| F{"dual 模式？"}
+    E -->|已复现| G{"dual 且开启关联探索？"}
+    E -->|待验证| R
+    F -->|否| R
+    F -->|是| H["探索遗漏的触发条件"]
+    G -->|否| R
+    G -->|是| I["保存首个直接复现候选，常规验证后再探索"]
+    H --> J["枚举最多 5 个公开使用场景"]
+    I --> J
+    J -->|无场景| R
+    J -->|有场景| K["批量生成最多 3 条测试变体"]
+    K --> L["场景编号校验与 AST 去重"]
+    L -->|存在有效变体| M["语法预检与有限自动修复"]
+    L -->|无有效变体| R
+    M -->|通过| N["逐条 Docker 双版本验证"]
+    M -->|无法通过预检| R
+    N --> R
 ```
 
 1. **固定提交。** 从 GitHub API 获取 base 和 head。旧版取二者的共同祖先，新版取 PR head。获取 Git 对象时再次校验 head，变化时将原因写入报告。
 2. **生成测试。** 模型根据 diff 给出候选的文件位置、触发条件和预期行为。默认流程为每条候选单独生成 pytest 用例。
-3. **验证行为。** 两个容器使用同一镜像和同一份用例，分别挂载对应版本的源码。容器断网运行，源码和测试只读挂载，每版限时 30 秒。
-4. **保存证据。** JSON 记录 `before_sha`、`after_sha`、候选位置、用例源码、pytest 节点 ID、目标断言行、两版运行结果、耗时和 Token 用量。
+3. **预检测试。** 通过 Python AST 检查外层测试，并静态解析能够确定内容的内嵌 Python 脚本。对可唯一定位的换行符转义错误进行确定性修复，全部复检通过后使用修复源码。无法静态展开的脚本交给隔离执行验证。
+4. **验证行为。** 两个容器使用同一镜像和同一份用例，分别挂载对应版本的源码。容器断网运行，源码和测试只读挂载，每版限时 30 秒。结合 pytest 执行阶段、异常类型与断言位置判定结果。
+5. **根据反馈继续探索。** 双通过的候选尝试寻找不同触发条件，开启关联探索时从已复现候选扩展其他场景。两种分支共享场景枚举、变体生成、预检与执行机制。
+6. **保存证据。** JSON 记录 `before_sha`、`after_sha`、候选位置、用例源码、pytest 节点 ID、目标断言行、两版运行结果、耗时和 Token 用量。每条测试的 `validation` 保存语法预检、修复前源码、修复记录和实际执行源码。
 
-`dual` 模式默认只对首次两版均通过的候选追加探索。第一次请求结合原调用、两版结果和 diff 枚举最多五种公开使用场景，第二次请求从中选取最多三个，批量生成独立的 pytest 用例。场景为空时跳过第二次请求。各变体在两版分别执行一次，结果不再触发探索。
+`dual` 模式默认只对首次两版均通过的候选追加探索。第一次请求结合原调用、两版结果和 diff 枚举最多五种公开使用场景，第二次请求从中选取最多三个，批量生成独立的 pytest 用例。场景为空时跳过第二次请求。执行前检查场景编号、空用例并进行基础 AST 去重。各变体在两版分别执行一次，结果不再触发探索。
 
 可在 `dual` 命令后加 `--explore-related` 开启关联探索。每个 PR 按候选顺序选择首个原始用例旧版通过、新版目标断言失败的候选，等常规验证完成后再使用剩余预算，最多追加两次模型请求和三组双版本验证。报告的 `explore_related` 记录开关，来源候选保留原用例和判定，关联场景及验证结果分别写入该候选的 `exploration` 和 `variant_attempts`。即使追加请求失败，原始复现证据仍保留，错误记入 `retry_error`。
 
@@ -95,6 +147,8 @@ flowchart LR
 | 本次未发现 | 审查未提出候选，或所有候选用例在两版均通过 |
 
 ## 对照评估
+
+以下三种模式的对照使用教务 RAG 项目的人工构造 PR，与上方真实 PR 实验分开统计。
 
 评估脚本对每个 PR 获取一次源码快照，让三种模式使用同一对 SHA、模型和预算。样例和人工标签保存在 [evaluation/cases.json](evaluation/cases.json)。
 
@@ -129,10 +183,11 @@ python evaluation/run.py --cases evaluation/cases.json
 | 路径 | 职责 |
 | --- | --- |
 | [src/pr_regression/source.py](src/pr_regression/source.py) | 获取 GitHub PR 元数据，固定快照和 diff，按需读取源码 |
-| [src/pr_regression/agents.py](src/pr_regression/agents.py) | 模型适配、三种审查模式和 Token 计量 |
+| [src/pr_regression/agents.py](src/pr_regression/agents.py) | 模型适配、候选分析、场景枚举、变体生成和 Token 计量 |
+| [src/pr_regression/validation.py](src/pr_regression/validation.py) | Python 语法预检、有限确定性修复及审计记录 |
 | [src/pr_regression/runner.py](src/pr_regression/runner.py)、[docker/](docker/) | 容器执行与 pytest 结果采集 |
-| [src/pr_regression/judge.py](src/pr_regression/judge.py)、[report.py](src/pr_regression/report.py) | 判定回归并保存结构化证据 |
-| [src/pr_regression/cli.py](src/pr_regression/cli.py) | CLI 参数、流程调度和终端摘要 |
+| [src/pr_regression/judge.py](src/pr_regression/judge.py)、[report.py](src/pr_regression/report.py) | 判定回归，保存首轮、变体、修复和模型用量证据 |
+| [src/pr_regression/cli.py](src/pr_regression/cli.py) | CLI 参数、双版本结果分支调度、变体去重和终端摘要 |
 | [evaluation/](evaluation/)、[tests/](tests/) | 对照评估、单元测试与集成测试 |
 
 启动 Docker 并构建默认测试镜像后运行以下命令。测试使用预设的 GitHub API 和模型回复，可以离线验证 Git 快照、容器执行与报告汇总。
