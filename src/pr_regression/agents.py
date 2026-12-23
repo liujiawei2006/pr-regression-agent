@@ -10,10 +10,11 @@ from urllib.request import Request, urlopen
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from .models import RunResult, TestCase
+from .preflight import ExecutionContext
 from .source import RevisionPair, SourceError, read_context
 
 Mode = Literal["diff", "single", "dual"]
-CandidateStage = Literal["full", "chunk", "merge", "no_thinking"]
+CandidateStage = Literal["full", "chunk", "merge", "no_thinking", "public_scenarios", "scenario_tests"]
 DEEPSEEK_ENDPOINTS = {
     "https://api.deepseek.com/chat/completions",
     "https://api.deepseek.com/v1/chat/completions",
@@ -64,24 +65,52 @@ class Exploration(BaseModel):
     scenarios: list[str] = Field(max_length=5)
 
 
+class PublicScenario(BaseModel):
+    path: str = Field(pattern=r"\S")
+    line: int = Field(ge=1)
+    trigger: str = Field(pattern=r"\S")
+    rationale: str = Field(pattern=r"\S")
+
+
+class PublicScenarios(BaseModel):
+    scenarios: list[PublicScenario] = Field(max_length=5)
+
+
 class Variant(Verification):
     scenario_id: int = Field(ge=1, le=5)
+    expected: str = Field(pattern=r"\S")
+    suspected: str = Field(pattern=r"\S")
 
 
 class Variants(BaseModel):
     variants: list[Variant] = Field(max_length=3)
 
 
-FinalReply = TypeVar("FinalReply", Findings, Verification, Exploration, Variants)
+class RepairDecision(BaseModel, extra="forbid"):
+    apply: bool = Field(strict=True)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class CallReview(RepairDecision):
+    valid_public_api: bool = Field(strict=True)
+    justified_expectation: bool = Field(strict=True)
+    internal_failure: bool = Field(strict=True)
+    related_to_diff: bool = Field(strict=True)
+    preserves_intent: bool = Field(strict=True)
+
+
+FinalReply = TypeVar("FinalReply", Findings, Verification, Exploration, Variants, RepairDecision, CallReview)
 
 TEST_RULES = (
-    "测试文件为 test_case.py，node_id 使用 test_case.py::函数名，"
-    "目标函数末尾使用一条 assert 检查契约，assertion_line 为该行从 1 开始的行号。"
-    "验证测试框架或 CLI 的退出行为时，在外层测试中用 sys.executable 和 subprocess.run 运行临时脚本，"
-    "捕获退出码和输出，用目标 assert 检查旧版应满足的行为，并在断言失败时显示子进程输出。"
-    "用多行字符串生成 Python 子脚本时优先使用原始字符串，正确处理嵌套引号、换行符和反斜杠转义，"
-    "提交前检查展开后的脚本能否被 Python 正常解析。"
-    "无法验证时用 null。"
+    "文件名 test_case.py，node_id 为 test_case.py::函数名。"
+    "按 execution_context 中两版共有的环境编写用例。源码和测试目录只读，临时文件写到 /tmp。"
+    "repository_tests 是仓库测试目录，仅当它出现在 import_roots 中才已加入模块搜索路径。"
+    "引用仓库测试模块时按实际挂载位置导入，不从生成用例的 __file__ 推算源码路径。"
+    "函数末尾用一条 assert 验证旧版契约，assertion_line 为其行号（从 1 起）。"
+    "提交前检查测试能否在独立 pytest 环境中运行，包括必要的框架初始化、模块导入、对象构造及前置数据准备，确保能够执行到目标操作。"
+    "验证测试框架或 CLI 退出行为时，外层测试用 sys.executable 和 subprocess.run 运行临时脚本，"
+    "捕获退出码和输出，断言失败时显示输出。"
+    "多行 Python 子脚本优先用原始字符串，核对引号、换行和反斜杠转义，确保展开后可解析。"
 )
 
 
@@ -358,7 +387,8 @@ def _diff_chunks(diff: str) -> list[str]:
     return chunks
 
 
-def _candidate_findings(model: ModelClient, instruction: str, data: dict, *, reserve_test: bool) -> Findings:
+def _candidate_findings(model: ModelClient, instruction: str, data: dict, *, reserve_test: bool,
+                        context_bytes: int = 0) -> Findings:
     """处理候选截断，直连 Flash 分块时沿用原思考配置和预算。"""
     schema = TypeAdapter(Findings)
     suffix = "返回对象本身，顶层不要用类型名称包装。" + json.dumps(schema.json_schema(), ensure_ascii=False)
@@ -377,7 +407,7 @@ def _candidate_findings(model: ModelClient, instruction: str, data: dict, *, res
         """在保留后续额度的前提下请求一次，并拒绝截断的候选列表。"""
         # Flash 的最大输出很大，分块和汇总按剩余预算限流，避免预留多个最大请求后无法发起分块。
         reserved_output = DEFAULT_OUTPUT_TOKENS if adaptive else model.max_output_tokens
-        test_budget = full_input_budget + reserved_output if reserve_test else 0
+        test_budget = full_input_budget + context_bytes + reserved_output if reserve_test else 0
         available = model.available_output(prompt) - test_budget - reserve
         if available < (1 if adaptive else model.max_output_tokens):
             raise ModelError("模型 Token 预算不足，无法执行完整候选分析")
@@ -474,8 +504,9 @@ def _candidate_findings(model: ModelClient, instruction: str, data: dict, *, res
     raise last_error
 
 
-def review(pair: RevisionPair, mode: Mode, model: ModelClient) -> list[Candidate]:
-    """仅用 PR diff 定位回归候选，并按模式生成双版本验证用例。"""
+def review(pair: RevisionPair, mode: Mode, model: ModelClient, *,
+           context: ExecutionContext | None = None) -> list[Candidate]:
+    """独立分析 diff，仅在生成测试的请求中附带双版本执行环境。"""
     test_rules = TEST_RULES
     data = {"diff": pair.diff}
     instruction = '逐个列出可疑行为，未发现候选时返回 {"candidates":[]}。'
@@ -485,6 +516,8 @@ def review(pair: RevisionPair, mode: Mode, model: ModelClient) -> list[Candidate
         "追踪同一输入在两版实际经过的实现，检查原有步骤是否仍会执行。"
         "当局部功能的修复改动了共享组件时，区分该修复直接服务的调用者与其他使用同一组件的调用者。"
         "沿后者的公开入口检查原有契约，优先验证这次改动意外影响的正常使用场景。"
+        "检查候选使用的公开 API、对象构造方式及参数组合，排除已有证据表明不合法或无法到达改动位置的调用。"
+        "对于仅凭 diff 无法确认的细节，允许保留合理假设，交由后续测试验证。"
         "只保留能描述具体行为差异的候选：trigger 写调用方式和输入，"
         "expected 写旧版在该调用下可观察到的结果，suspected 写新版的不同结果及代码依据。"
         "两版结果一致或已排除的猜测从 candidates 中移除。"
@@ -493,7 +526,7 @@ def review(pair: RevisionPair, mode: Mode, model: ModelClient) -> list[Candidate
         instruction += (
             "为每个候选写最小 pytest：按 trigger 调用公开入口，保留触发差异所需的参数，"
             "选择旧版能够正常结束的输入，或明确捕获旧版预期的异常；"
-            "用一个目标 assert 检查 expected。逐行核对源码和 assertion_line。"
+            "核对源码和 assertion_line，无法验证时将 test 设为 null。"
         ) + test_rules
     else:
         instruction += (
@@ -501,15 +534,20 @@ def review(pair: RevisionPair, mode: Mode, model: ModelClient) -> list[Candidate
             "分别写清调用者、触发所需的输入或顺序、旧版可见结果、新版疑似症状和对应的 diff 依据。test 留空。"
         )
     if mode == "single":
+        if context:
+            data["execution_context"] = context.test_input()
         return _session(pair, model, instruction, data, Findings, allow_read=False).candidates
 
-    candidates = _candidate_findings(model, instruction, data, reserve_test=mode == "dual").candidates
+    candidates = _candidate_findings(model, instruction, data, reserve_test=mode == "dual",
+                                     context_bytes=context.input_bytes() if context else 0).candidates
     for candidate in candidates:
         candidate.test = None
     if mode == "dual" and candidates:
         # 每条候选独立生成用例，避免其他候选及用例进入当前提示词。
         for candidate in candidates:
             data = {"diff": pair.diff, "candidate": candidate.model_dump(exclude={"test"})}
+            if context:
+                data["execution_context"] = context.test_input()
             result = _session(pair, model, '为当前候选编写一条最小 pytest，返回 {"test":用例对象}；'
                               '无法生成时返回 {"test":null}。' + test_rules,
                               data, Verification, allow_read=False)
@@ -517,9 +555,69 @@ def review(pair: RevisionPair, mode: Mode, model: ModelClient) -> list[Candidate
     return candidates
 
 
+ScenarioReply = TypeVar("ScenarioReply", PublicScenarios, Variants)
+
+
+def _scenario_request(model: ModelClient, instruction: str, data: dict, final: type[ScenarioReply],
+                      *, context_bytes: int = 0) -> ScenarioReply:
+    """为零候选分支发送一次独立请求，记录阶段并拒绝截断回复。"""
+    schema = TypeAdapter(final)
+    messages = [
+        {"role": "system", "content": SYSTEM_PREFIX + instruction + json.dumps(schema.json_schema(), ensure_ascii=False)},
+        {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
+    ]
+    cap = model.max_output_tokens
+    if final is PublicScenarios:
+        # 枚举和测试均需重发完整 diff，按候选阶段的方式估算一轮测试开销。
+        reserve = _input_reservation(messages) + context_bytes + min(DEFAULT_OUTPUT_TOKENS, cap)
+        cap = min(cap, model.available_output(messages) - reserve)
+        if cap < 1:
+            raise ModelError("模型 Token 预算不足，无法枚举公开场景并预留测试生成额度")
+    start = len(model.requests)
+    try:
+        result = model.complete(messages, schema, output_cap=cap)
+    finally:
+        if len(model.requests) > start:
+            diagnostic = model.requests[-1]
+            diagnostic.candidate_stage = "public_scenarios" if final is PublicScenarios else "scenario_tests"
+            diagnostic.candidate_trigger = "empty_candidates"
+    if len(model.requests) > start and diagnostic.finish_reason == "length":
+        raise ModelError("公开场景或测试回复达到单次输出上限")
+    return result
+
+
+def explore_empty_findings(pair: RevisionPair, model: ModelClient, *,
+                           context: ExecutionContext | None = None) -> PublicScenarios:
+    """仅用完整 diff 独立枚举公开调用，并为一次批量测试生成预留预算。"""
+    instruction = (
+        "从调用者角度枚举最多五种互不等价的合法公开用法，先不要写测试或判断是否存在回归。"
+        "path 和 line 指向改动位置，trigger 写具体调用、参数与顺序，rationale 解释如何经过改动及为何值得验证。"
+        "考虑合法边界输入、前序操作留下的状态、后续消费结果的操作及其组合。"
+        "即使暂时无法推断两版差异也可保留。不得伪造内部状态或替换私有实现。无合适用法时返回空数组。"
+    )
+    # 环境只计入下一次生成用例的预算，枚举阶段仍仅接收 diff。
+    return _scenario_request(model, instruction, {"diff": pair.diff}, PublicScenarios,
+                             context_bytes=context.input_bytes() if context else 0)
+
+
+def generate_scenario_tests(pair: RevisionPair, scenarios: PublicScenarios, model: ModelClient, *,
+                            context: ExecutionContext | None = None) -> Variants:
+    """为零候选后枚举的公开场景批量生成独立测试与执行前预测。"""
+    instruction = (
+        "从 scenarios 选最多三个路径不同的场景，按给定 scenario_id 各写一条独立的最小 pytest。"
+        "实际调用指定公开接口，核对前置数据与参数，不得修改被测源码、替换私有实现或伪造内部状态。"
+        "expected 写旧版应有的可观察结果并据此断言，suspected 写结合 diff 值得检查的行为偏差，"
+        "不要求事先确定新版会失败，不得编造实测结果。无法构造的场景可跳过，均无法构造时返回空数组。"
+    ) + TEST_RULES
+    data = {"diff": pair.diff, "scenarios": dict(enumerate(scenarios.model_dump()["scenarios"], 1))}
+    if context:
+        data["execution_context"] = context.test_input()
+    return _scenario_request(model, instruction, data, Variants)
+
+
 def enumerate_scenarios(pair: RevisionPair, candidate: Candidate, before: RunResult,
                         after: RunResult, model: ModelClient) -> Exploration:
-    """结合双版本结果，从当前候选枚举最多五种不同的公开使用方式。"""
+    """结合双版本结果和条件间的相互影响，枚举最多五种不同的公开使用方式。"""
     if after.outcome == "target_assertion_failed":
         context = (
             "原用例在旧版通过，新版在目标断言失败。根据已有证据探索同一改动影响的其他使用场景。"
@@ -532,9 +630,13 @@ def enumerate_scenarios(pair: RevisionPair, candidate: Candidate, before: RunRes
         "只探索当前候选的使用场景，先不要写测试。"
         "在 same_value 中引用 diff 解释改动依赖的假设、关键变量及原用例覆盖的取值。"
         "从调用者可选择的输入、对象构造、声明形式或调用顺序中，找出能改变关键变量的条件。"
+        "除当前调用的输入边界外，还要考虑此前的公开操作给对象留下的状态，以及后续调用如何使用结果。"
+        "若 diff 支持两个条件共同影响改动行为，优先组合这两个条件，"
+        "并说明为什么单独改变其中一个条件可能无法暴露问题。"
         "在 scenarios 按相关性列出最多五种互不等价且区别于原用例的合法公开用法。"
         "每项写出具体调用或声明、它如何到达改动行、取值可能如何变化以及调用者可观察的结果。"
-        "优先覆盖不同取值或执行路径。允许保留待实测的推测，不能因尚未证实会失败就排除该用法。"
+        "优先覆盖不同取值或执行路径，避免只替换参数值却反复验证同一种行为。"
+        "允许保留待实测的推测，不能因尚未证实会失败就排除该用法。"
         "不得替换私有实现、伪造内部状态或改动被测源码。无合适用法时返回空数组并说明原因。"
     )
     data = {"diff": pair.diff, "candidate": candidate.model_dump(include={
@@ -545,11 +647,15 @@ def enumerate_scenarios(pair: RevisionPair, candidate: Candidate, before: RunRes
 
 
 def generate_variants(pair: RevisionPair, candidate: Candidate, scenarios: list[str],
-                      model: ModelClient) -> Variants:
-    """从已枚举的场景中选择最多三个，批量生成独立的最小测试。"""
+                      model: ModelClient, *, context: ExecutionContext | None = None) -> Variants:
+    """为最多三个场景分别预测旧版契约和新版风险，并批量生成对应测试。"""
     instruction = (
         "从 scenarios 中选最多三个最能改变关键变量且路径不同的场景，scenario_id 使用给出的编号。"
         "每个编号只用一次，每条变体都从原用例出发，只改变所选使用条件。"
+        "逐条根据当前场景的实际输入独立推导 expected 和 suspected，不能直接沿用初始候选的预测。"
+        "expected 写出旧版应有的可观察结果，具体值随输入推导，与该测试的目标断言一致。"
+        "suspected 结合 diff 说明该场景下新版哪个调用可能出现何种可验证的异常或行为偏差，"
+        "不要把推测写成实测结果，也不要编造异常消息。"
         "在真正运行的代码中实现该调用，逐条核对实际执行路径，不能只改测试名、文件名或注释。"
         "保留原有公开行为契约和目标断言的含义，每条用例可单独执行。"
         "不得修改被测源码、伪造内部状态、替换私有方法或改变预期来制造失败。"
@@ -559,4 +665,6 @@ def generate_variants(pair: RevisionPair, candidate: Candidate, scenarios: list[
         "path", "line", "trigger", "expected", "suspected"}),
         "test": candidate.test.model_dump(),
         "scenarios": dict(enumerate(scenarios, start=1))}
+    if context:
+        data["execution_context"] = context.test_input()
     return _session(pair, model, instruction, data, Variants, allow_read=False, retry_format=False)

@@ -6,14 +6,18 @@ import subprocess
 from unittest.mock import Mock
 
 import pytest
+from pydantic import ValidationError
 
 from pr_regression import agents, cli, source
 from pr_regression.models import RunResult
+from pr_regression.preflight import ExecutionContext, RuntimeInfo
 from pr_regression.source import PullRequest, RevisionPair, SourceError
 
 
 TEST = {"source": "def test_value():\n    assert True\n", "node_id": "test_case.py::test_value", "assertion_line": 2}
 FINDING = {"path": "qa.py", "line": 7, "trigger": "空结果", "expected": "提示资料不足", "suspected": "提示消失"}
+PREDICTION = {"expected": "返回 3", "suspected": "计数可能变为 2"}
+PUBLIC_SCENARIO = {"path": "qa.py", "line": 7, "trigger": "空结果", "rationale": "检验空结果分支的提示"}
 
 
 @pytest.fixture
@@ -26,6 +30,10 @@ def app(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "read_pr", Mock(return_value=pr))
     monkeypatch.setattr(cli, "checkout_pr", Mock(return_value=pair))
     monkeypatch.setattr(cli.ModelClient, "from_env", Mock(return_value=model))
+    runtime = RuntimeInfo(python="3.11.18", pytest="8.4.2", import_roots=["/app", "/tests"],
+                          repository_tests="/app/tests", dependencies={"asgiref": "3.10.0"},
+                          warnings=["仅供报告"], errors=[])
+    monkeypatch.setattr(cli, "preflight", Mock(return_value=ExecutionContext(before=runtime, after=runtime)))
     monkeypatch.setattr(cli, "run_pair", Mock())
     monkeypatch.setattr(agents, "read_context", Mock(return_value="source text"))
 
@@ -42,7 +50,7 @@ def app(monkeypatch, tmp_path):
     ("target_assertion_failed", "已复现"), ("pass", "本次未发现"), ("unverified", "待验证"),
 ])
 def test_single_evidence(app, capsys, outcome, status):
-    """验证单会话只收 diff，并按双版本结果输出状态及完整证据。"""
+    """验证单会话收到 diff 和双版运行环境，报告保留诊断信息与执行证据。"""
     model, run = app
     model.complete.return_value = agents.Findings(candidates=[agents.Candidate(**FINDING, test=TEST)])
     cli.run_pair.return_value = (
@@ -59,9 +67,29 @@ def test_single_evidence(app, capsys, outcome, status):
     assert (entry["before"]["outcome"], entry["after"]["outcome"]) == ("pass", outcome)
     assert report["input_tokens"] == 10 and report["output_tokens"] == 5
     model.complete.assert_called_once()
-    assert json.loads(model.complete.call_args.args[0][-1]["content"]) == {"diff": "patch"}
+    payload = json.loads(model.complete.call_args.args[0][-1]["content"])
+    assert payload == {"diff": "patch", "execution_context": cli.preflight.return_value.test_input()}
+    assert report["execution_context"]["before"]["warnings"] == ["仅供报告"]
+    assert "warnings" not in payload["execution_context"]["before"]
     agents.read_context.assert_not_called()
     assert cli.run_pair.call_args.kwargs["timeout_s"] == 30
+
+
+@pytest.mark.parametrize("mode", ["single", "dual"])
+def test_preflight_stops_before_model(app, mode):
+    """验证任一版本缺少依赖时保留 SHA 和失败原因，且不会请求模型或执行生成测试。"""
+    model, run = app
+    cli.preflight.return_value = ExecutionContext(errors=["新版：缺少依赖 asgiref"])
+    report = run("--mode", mode, "--image", "local:check")
+    pair = cli.checkout_pr.return_value
+    cli.preflight.assert_called_once_with(pair.before_dir, pair.after_dir, image="local:check")
+    assert (report["before_sha"], report["after_sha"]) == (pair.before_sha, pair.after_sha)
+    assert report["status"] == "待验证" and "新版：缺少依赖 asgiref" in report["reason"]
+    assert report["execution_context"]["errors"] == ["新版：缺少依赖 asgiref"]
+    assert report["input_tokens"] == report["output_tokens"] == 0
+    assert report["requests"] == report["candidates"] == []
+    model.complete.assert_not_called()
+    cli.run_pair.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["diff", "single", "dual"])
@@ -98,10 +126,11 @@ def test_single_wrong_assertion_line(app, body, correctable):
 
 @pytest.mark.parametrize(("findings", "status"), [([], "本次未发现"), ([FINDING], "待验证")])
 def test_diff_only(app, findings, status):
-    """验证纯 diff 模式只报告候选，空列表和有候选时分别汇总。"""
+    """验证纯 diff 模式跳过环境预检，只报告候选并按结果汇总。"""
     model, run = app
     model.complete.return_value = agents.Findings(candidates=findings)
     assert run("--mode", "diff")["status"] == status
+    cli.preflight.assert_not_called()
     agents.read_context.assert_not_called()
     cli.run_pair.assert_not_called()
 
@@ -124,8 +153,10 @@ def test_dual_mixed(app):
     first, second, third, retry = model.complete.call_args_list
     assert first.args[0][0] != second.args[0][0]
     assert json.loads(first.args[0][1]["content"]) == {"diff": "patch"}
-    assert json.loads(second.args[0][1]["content"]) == {"diff": "patch", "candidate": FINDING}
-    assert json.loads(third.args[0][1]["content"]) == {"diff": "patch", "candidate": dict(FINDING, line=9)}
+    cli.preflight.assert_called_once()
+    shared = {"diff": "patch", "execution_context": cli.preflight.return_value.test_input()}
+    assert json.loads(second.args[0][1]["content"]) == {**shared, "candidate": FINDING}
+    assert json.loads(third.args[0][1]["content"]) == {**shared, "candidate": dict(FINDING, line=9)}
     assert all(len(call.args[0]) == 2 for call in (first, second, third))
     assert first.args[1].json_schema() == agents.Findings.model_json_schema()
     assert second.args[1].json_schema() == agents.Verification.model_json_schema()
@@ -136,13 +167,13 @@ def test_dual_mixed(app):
 
 @pytest.mark.parametrize("outcome", ["target_assertion_failed", "pass", "unverified"])
 def test_dual_directed_retry(app, outcome):
-    """验证双通过后先枚举再生成，保留原证据并按变体结果判定。"""
+    """验证双通过后使用变体预测并在初始证据中保留原预测。"""
     model, run = app
     changed = dict(TEST, source="def test_value():\n    assert 2 == 3\n")
     model.complete.side_effect = [
         agents.Findings(candidates=[FINDING]), agents.Verification(test=TEST),
         agents.Exploration(same_value="原调用绑定了实例", scenarios=["改用合法非绑定调用"]),
-        agents.Variants(variants=[{"scenario_id": 1, "test": changed}]),
+        agents.Variants(variants=[{"scenario_id": 1, **PREDICTION, "test": changed}]),
     ]
     passed = RunResult(outcome="pass", duration_ms=1, detail="")
     cli.run_pair.side_effect = [(passed, passed), (passed, RunResult(outcome=outcome, duration_ms=2, detail=""))]
@@ -151,6 +182,9 @@ def test_dual_directed_retry(app, outcome):
     assert report["status"] == {"pass": "本次未发现", "unverified": "待验证",
                                 "target_assertion_failed": "已复现"}[outcome]
     assert entry["test"] == changed and entry["after"]["outcome"] == outcome
+    for key, value in PREDICTION.items():
+        assert entry[key] == entry["variant_attempts"][0][key] == value
+        assert entry["initial_attempt"][key] == FINDING[key]
     assert entry["initial_attempt"]["test"] == TEST
     assert entry["initial_attempt"]["after"]["outcome"] == "pass"
     assert entry["initial_attempt"]["initial_attempt"] is None
@@ -158,10 +192,26 @@ def test_dual_directed_retry(app, outcome):
     assert cli.run_pair.call_count == 2 and model.complete.call_count == 4
     sent = model.complete.call_args_list[2].args[0]
     assert len(sent) == 2
+    variant_input = json.loads(model.complete.call_args_list[3].args[0][1]["content"])
+    assert variant_input["execution_context"] == cli.preflight.return_value.test_input()
     assert json.loads(sent[1]["content"]) == {
         "diff": "patch", "candidate": FINDING, "test": TEST,
         "before": passed.model_dump(), "after": passed.model_dump()}
     agents.read_context.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["expected", "suspected"])
+@pytest.mark.parametrize("value", [None, "", "  \n"])
+def test_variant_requires_prediction(field, value):
+    """验证变体缺少预测或仅提供空白时拒绝该批回复，避免回退到初始预测。"""
+    variant = {"scenario_id": 1, **PREDICTION, "test": TEST}
+    if value is None:
+        del variant[field]
+    else:
+        variant[field] = value
+    with pytest.raises(ValidationError) as error:
+        agents.Variants.model_validate_json(json.dumps({"variants": [variant]}))
+    assert error.value.errors()[0]["loc"] == ("variants", 0, field)
 
 
 @pytest.mark.parametrize("reply", ["null", "same", "error"])
@@ -174,7 +224,7 @@ def test_dual_retry_without_execution(app, reply):
     else:
         replies.append(agents.Exploration(same_value="分析", scenarios=[] if reply == "null" else ["变体"]))
         if reply == "same":
-            replies.append(agents.Variants(variants=[{"scenario_id": 1, "test": TEST}]))
+            replies.append(agents.Variants(variants=[{"scenario_id": 1, **PREDICTION, "test": TEST}]))
     model.complete.side_effect = replies
     passed = RunResult(outcome="pass", duration_ms=1, detail="")
     cli.run_pair.return_value = (passed, passed)
@@ -519,14 +569,60 @@ def test_reproduced_takes_priority(app):
     assert [entry["status"] for entry in report["candidates"]] == ["待验证", "已复现"]
 
 
+def test_empty_candidates_no_scenarios(app):
+    """验证零候选后只用原始 diff 枚举一次，无场景时不生成测试。"""
+    model, run = app
+    model.complete.side_effect = [agents.Findings(candidates=[]), agents.PublicScenarios(scenarios=[])]
+    report = run("--explore-related", "--repair-tests")
+    assert report["status"] == "本次未发现" and report["public_scenarios"] == {"scenarios": []}
+    first, second = model.complete.call_args_list
+    assert first.args[0][0] != second.args[0][0]
+    assert second.args[0][1:] == [{"role": "user", "content": json.dumps({"diff": "patch"})}]
+    cli.run_pair.assert_not_called()
+    agents.read_context.assert_not_called()
+
+
+def test_empty_candidates_budget(app):
+    """验证额度不足时不发枚举请求，也不把预算错误计为未发现。"""
+    model, run = app
+    model.available_output.side_effect = [64000, 1]
+    model.complete.return_value = agents.Findings(candidates=[])
+    report = run()
+    assert report["status"] == "待验证" and "预算不足" in report["reason"]
+    model.complete.assert_called_once()
+
+
+def test_empty_candidates_preserve_scenarios(app):
+    """验证测试生成失败仍保留场景，重复用例只执行一次且双通过不递归。"""
+    model, run = app
+    scenarios = agents.PublicScenarios(scenarios=[PUBLIC_SCENARIO, dict(PUBLIC_SCENARIO, trigger="先清空")])
+    initial = [agents.Findings(candidates=[]), scenarios]
+    model.complete.side_effect = [
+        *initial, agents.ModelError("测试生成失败"), *initial,
+        agents.Variants(variants=[{"scenario_id": i, **PREDICTION, "test": TEST} for i in (2, 1, 3)]),
+    ]
+    passed = RunResult(outcome="pass", duration_ms=1, detail="")
+    cli.run_pair.return_value = (passed, passed)
+    failed = run()
+    assert failed["public_scenarios"] == scenarios.model_dump() and failed["reason"] == "测试生成失败"
+    generated = json.loads(model.complete.call_args_list[2].args[0][1]["content"])
+    assert generated["execution_context"] == cli.preflight.return_value.test_input()
+    report = run()
+    entry, = report["candidates"]
+    assert entry["public_scenario_id"] == 2 and entry["trigger"] == "先清空"
+    assert "相同用例" in report["reason"] and "越界" in report["reason"]
+    cli.run_pair.assert_called_once()
+
+
 @pytest.mark.skipif(shutil.which("docker") is None, reason="需要 Docker")
+@pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize(("version", "status", "outcome"), [
     ("after_regression", "已复现", "target_assertion_failed"),
     ("after_unchanged", "本次未发现", "pass"),
     ("after_missing_dependency", "待验证", "unverified"),
 ])
-def test_sample_pipeline(tmp_path, monkeypatch, version, status, outcome):
-    """用固定的外部响应、真实 Git 和容器验证三种样例的完整证据链。"""
+def test_sample_pipeline(tmp_path, monkeypatch, version, status, outcome, empty):
+    """用固定模型回复和真实 Git、Docker 验证常规候选与补充场景的三种判定。"""
     examples = Path(__file__).resolve().parents[1] / "examples" / "empty_retrieval"
     repo = tmp_path / "origin"
     repo.mkdir()
@@ -558,7 +654,11 @@ def test_sample_pipeline(tmp_path, monkeypatch, version, status, outcome):
         "assertion_line": 5,
     }
     replies = [{"candidates": [FINDING]}, {"test": test}]
-    if version == "after_unchanged":
+    if empty:
+        replies = [{"candidates": []}, {"scenarios": [PUBLIC_SCENARIO]},
+                   {"variants": [{"scenario_id": 1, "expected": FINDING["expected"],
+                                  "suspected": FINDING["suspected"], "test": test}]}]
+    elif version == "after_unchanged":
         replies.append({"same_value": "返回值相同", "scenarios": []})
     responses = [BytesIO(json.dumps({
         "choices": [{"message": {"content": json.dumps(reply)}}],
@@ -573,12 +673,19 @@ def test_sample_pipeline(tmp_path, monkeypatch, version, status, outcome):
     evidence, = report["candidates"]
     assert evidence["before"]["outcome"] == "pass" and evidence["after"]["outcome"] == outcome
     assert evidence["test"] == test
+    if empty:
+        assert [r["candidate_stage"] for r in report["requests"]] == ["full", "public_scenarios", "scenario_tests"]
+        assert report["requests"][0]["candidate_count"] == 0
+        assert report["public_scenarios"] == replies[1] and evidence["public_scenario_id"] == 1
+        assert report["confirmation_counts"]["首次执行直接确认"] == int(status == "已复现")
+    else:
+        assert report["public_scenarios"] is None
     assert report["mode"] == "dual"
     assert (report["input_tokens"], report["output_tokens"]) == (180 * len(replies), 90 * len(replies))
 
 
 def test_related_exploration_preserves_source(app):
-    """验证多条首轮复现时只扩展第一条，变体结果独立保存且不递归。"""
+    """验证关联探索保留首个复现候选，并独立保存各变体的预测及结果。"""
     model, run = app
     passed = RunResult(outcome="pass", duration_ms=1, detail="")
     failed = RunResult(outcome="target_assertion_failed", duration_ms=2, detail="原断言失败")
@@ -588,18 +695,25 @@ def test_related_exploration_preserves_source(app):
         agents.Findings(candidates=[FINDING, dict(FINDING, line=9)]),
         agents.Verification(test=TEST), agents.Verification(test=TEST),
         agents.Exploration(same_value="原调用", scenarios=["条件一", "条件二"]),
-        agents.Variants(variants=[{"scenario_id": 1, "test": changed}, {"scenario_id": 2, "test": other}]),
+        agents.Variants(variants=[
+            {"scenario_id": 1, "expected": "接受 1", "suspected": "拒绝 1", "test": changed},
+            {"scenario_id": 2, "expected": "接受 2", "suspected": "拒绝 2", "test": other}]),
     ]
     cli.run_pair.side_effect = [(passed, failed), (passed, failed), (passed, passed), (passed, failed)]
     report = run("--explore-related")
     first, second = report["candidates"]
     assert report["explore_related"] and report["status"] == first["status"] == "已复现"
     assert first["test"] == TEST and first["trigger"] == FINDING["trigger"]
+    assert (first["expected"], first["suspected"]) == (FINDING["expected"], FINDING["suspected"])
+    assert [(v["expected"], v["suspected"]) for v in first["variant_attempts"]] == [
+        ("接受 1", "拒绝 1"), ("接受 2", "拒绝 2")]
     assert first["after"] == failed.model_dump() and first["validation"]["executed_source"] == TEST["source"]
     assert first["initial_attempt"] is None and first["refinement"] is None
     assert [item["status"] for item in first["variant_attempts"]] == ["本次未发现", "已复现"]
     assert second["exploration"] is None and not second["variant_attempts"]
     assert model.complete.call_count == 5 and cli.run_pair.call_count == 4
+    generated = json.loads(model.complete.call_args_list[4].args[0][1]["content"])
+    assert generated["execution_context"] == cli.preflight.return_value.test_input()
     system, user = model.complete.call_args_list[3].args[0]
     assert "新版在目标断言失败" in system["content"] and "两版均通过" not in system["content"]
     assert json.loads(user["content"]) == {
@@ -635,10 +749,11 @@ def test_related_exploration_requires_dual(mode):
 
 
 def test_multiple_variants(app):
-    """验证五个场景最多验证三个变体，保留全部结果且优先选取已复现证据。"""
+    """验证乱序返回的三个变体均匹配各自的预测，顶层展示已复现场景。"""
     model, run = app
     scenarios = ["输入一", "输入二", "输入三", "输入四", "输入五"]
-    variants = [{"scenario_id": i, "test": dict(TEST, source=TEST["source"].replace("True", str(i)))}
+    variants = [{"scenario_id": i, "expected": f"返回 {i}", "suspected": f"遗漏 {i}",
+                 "test": dict(TEST, source=TEST["source"].replace("True", str(i)))}
                 for i in (5, 2, 3)]
     model.complete.side_effect = [
         agents.Findings(candidates=[FINDING]), agents.Verification(test=TEST),
@@ -648,6 +763,7 @@ def test_multiple_variants(app):
     cli.run_pair.side_effect = [(passed, passed), (passed, passed), (passed, failed), (passed, passed)]
     entry, = run()["candidates"]
     assert entry["status"] == "已复现" and entry["trigger"] == "输入二"
+    assert (entry["expected"], entry["suspected"]) == ("返回 2", "遗漏 2")
     assert entry["exploration"]["scenarios"] == scenarios
     assert [attempt["trigger"] for attempt in entry["variant_attempts"]] == ["输入五", "输入二", "输入三"]
     assert entry["initial_attempt"]["test"] == TEST
@@ -682,8 +798,8 @@ def test_variant_filtering_and_failure(app):
     exploration = agents.Exploration(same_value="原条件", scenarios=["第一种", "第二种"])
     initial = [agents.Findings(candidates=[FINDING]), agents.Verification(test=TEST), exploration]
     model.complete.side_effect = [*initial, agents.Variants(variants=[
-        {"scenario_id": 4, "test": TEST}, {"scenario_id": 1, "test": changed},
-        {"scenario_id": 1, "test": TEST}]), *initial, agents.ModelError("预算不足")]
+        {"scenario_id": 4, **PREDICTION, "test": TEST}, {"scenario_id": 1, **PREDICTION, "test": changed},
+        {"scenario_id": 1, **PREDICTION, "test": TEST}]), *initial, agents.ModelError("预算不足")]
     passed = RunResult(outcome="pass", duration_ms=1, detail="")
     cli.run_pair.return_value = (passed, passed)
     first, = run()["candidates"]
@@ -726,3 +842,52 @@ def test_flash_chunk_budget(monkeypatch):
     agents._candidate_findings(client, "检查", {"diff": diff}, reserve_test=True)
     assert [r.candidate_stage for r in client.requests] == ["full", "chunk", "chunk", "merge"]
     assert all(r.thinking == "enabled" and r.max_tokens <= 393216 for r in client.requests)
+
+@pytest.mark.parametrize("outcome", ["pass", "unverified", "target_assertion_failed"])
+def test_dual_repair_once(app, outcome):
+    """验证相同参数错误只修复一次，保留原证据且不触发任何探索。"""
+    model, run = app
+    test = dict(TEST, source="def test_value():\n    x = read(7, extra=False)\n    assert x == 10\n", assertion_line=3)
+    model.complete.side_effect = [
+        agents.Findings(candidates=[FINDING]), agents.Verification(test=test),
+        agents.RepairDecision(apply=True, reason="多余配置"),
+    ]
+    error = RunResult(outcome="unverified", duration_ms=2, detail="call",
+                      failure={"test_line": 2, "unexpected_keyword": "extra"})
+    passed = RunResult(outcome="pass", duration_ms=1, detail="")
+    cli.run_pair.side_effect = [(error, error), (passed, RunResult(outcome=outcome, duration_ms=1, detail=""))]
+    report = run("--explore-related", "--repair-tests")
+    entry, = report["candidates"]
+    assert report["repair_tests"] and model.complete.call_count == 3 and cli.run_pair.call_count == 2
+    assert entry["initial_attempt"]["test"] == test
+    assert entry["initial_attempt"]["before"]["failure"]["unexpected_keyword"] == "extra"
+    assert entry["test"]["source"] == "def test_value():\n    x = read(7)\n    assert x == 10\n"
+    assert entry["repair_decision"]["apply"]
+    assert report["status"] == {"pass": "本次未发现", "unverified": "待验证",
+                                "target_assertion_failed": "已复现"}[outcome]
+
+
+@pytest.mark.parametrize("reject", [True, False, None])
+def test_repair_rejected_or_invalid(app, reject):
+    """验证默认不请求修复，启用后拒绝或格式错误也保留首轮结果。"""
+    model, run = app
+    test = dict(TEST, source="def test_value():\n    x = read(extra=False)\n    assert x\n", assertion_line=3)
+    model.complete.side_effect = [
+        agents.Findings(candidates=[FINDING]), agents.Verification(test=test),
+        agents.RepairDecision(apply=False, reason="影响输入") if reject else agents.ReplyFormatError("格式错误"),
+    ]
+    error = RunResult(outcome="unverified", duration_ms=2, detail="call",
+                      failure={"test_line": 2, "unexpected_keyword": "extra"})
+    cli.run_pair.return_value = error, error
+    report = run() if reject is None else run("--repair-tests")
+    entry, = report["candidates"]
+    assert entry["status"] == "待验证" and entry["test"] == test
+    if reject is None:
+        assert not report["repair_tests"] and entry["repair_decision"] is None
+        assert model.complete.call_count == 2 and cli.run_pair.call_count == 1
+        return
+    assert model.complete.call_count == 3 and cli.run_pair.call_count == 1
+    if reject:
+        assert entry["repair_decision"]["reason"] == "影响输入"
+    else:
+        assert entry["retry_error"] == "格式错误"

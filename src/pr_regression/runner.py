@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
-from .models import Outcome, RunResult, TestCase
+from .models import CallFailure, Outcome, ProjectCall, RunResult, TestCase
 
 
 def _classify(phases: list, exit_code: int, test: TestCase) -> tuple[Outcome, str]:
@@ -32,9 +32,42 @@ def _classify(phases: list, exit_code: int, test: TestCase) -> tuple[Outcome, st
     return "unverified", f"call: {call.get('outcome')}，未确认目标断言失败"
 
 
+def _call_failure(phases: list, exit_code: int, assertion_line: int | None = None) -> CallFailure | None:
+    """仅提取 setup 和 teardown 正常且调用确实失败时的结构化诊断。"""
+    match phases:
+        case [{"phase": "setup", "outcome": "passed"},
+              {"phase": "call", "outcome": "failed", "test_line": int(line)} as call,
+              {"phase": "teardown", "outcome": "passed"}] if exit_code == 1:
+            # 断言求值异常单独核对，不能按断言之前的参数错误处理。
+            if (line == assertion_line and isinstance(call.get("message_sha256"), str)
+                    and call.get("error_class") == f"builtins.{call.get('exception')}"):
+                return CallFailure(test_line=line, error_class=call["error_class"], message_sha256=call["message_sha256"])
+            if call.get("exception") == "TypeError" and isinstance(call.get("unexpected_keyword"), str):
+                return CallFailure(test_line=line, unexpected_keyword=call["unexpected_keyword"])
+            if (call.get("exception") == "OperationalError" and isinstance(call.get("missing_column"), str)
+                    and call.get("error_class") in ("django.db.utils.OperationalError", "sqlite3.OperationalError")):
+                return CallFailure(test_line=line, missing_column=call["missing_column"], error_class=call["error_class"])
+            # 入口和最终抛错点都必须在挂载的项目内，缺少列信息的旧探针不推测调用。
+            match call:
+                case {"call_span": [int(), int(), int(), int()] as span, "callee": str(name),
+                      "callee_file": str(path), "file": str(origin), "line": int(end),
+                      "error_class": str(kind), "message_sha256": str(digest)} if (
+                    assertion_line and line < assertion_line and end > 0
+                    and kind == f"builtins.{call.get('exception')}"
+                    and all(p.startswith("/app/") and ".." not in PurePosixPath(p).parts for p in (path, origin))
+                ):
+                    return CallFailure(test_line=line, error_class=kind, message_sha256=digest,
+                                       project_call=ProjectCall(span=tuple(span), callee=name, callee_file=path,
+                                                                origin_file=origin, origin_line=end))
+    return None
+
+
 def _run_version(
-    source: Path, tests: Path, test: TestCase, image: str, timeout_s: int
+    source: Path, tests: Path, test: TestCase, image: str, timeout_s: int,
+    logs: dict[str, str] | None = None, side: str = "",
 ) -> RunResult:
+    """在隔离容器运行单版测试，仅为阶段完整的调用失败保留修复线索。"""
+    failure = None
     name = f"pr-regression-{uuid4().hex}"
     command = [
         "docker", "run", "--rm", "--pull=never", "--name", name,
@@ -62,6 +95,8 @@ def _run_version(
     except OSError as error:
         outcome, detail = "unverified", f"无法启动 Docker：{error}"
     else:
+        if logs is not None:
+            logs[side] = process.stdout + ("\n" + process.stderr if process.stderr else "")
         prefix = "PR_REGRESSION_PHASES "
         records = [line[len(prefix):] for line in process.stdout.splitlines() if line.startswith(prefix)]
         if len(records) == 1:
@@ -71,6 +106,7 @@ def _run_version(
                 phases = None
             if isinstance(phases, list):
                 outcome, detail = _classify(phases, process.returncode, test)
+                failure = _call_failure(phases, process.returncode, test.assertion_line)
             else:
                 outcome, detail = "unverified", "pytest 阶段记录格式错误"
         else:
@@ -79,13 +115,16 @@ def _run_version(
                 f"缺少唯一的 pytest 阶段报告（退出码 {process.returncode}）"
                 + (f"：{detail[-1]}" if detail else "")
             )
-    return RunResult(outcome=outcome, duration_ms=int((monotonic() - started) * 1000), detail=detail)
+    if logs is not None and side not in logs:
+        logs[side] = detail
+    return RunResult(outcome=outcome, duration_ms=int((monotonic() - started) * 1000), detail=detail, failure=failure)
 
 
 def run_pair(
-    before_dir: Path, after_dir: Path, test: TestCase, *, image: str, timeout_s: int
+    before_dir: Path, after_dir: Path, test: TestCase, *, image: str, timeout_s: int,
+    logs: dict[str, str] | None = None,
 ) -> tuple[RunResult, RunResult]:
-    """Run the same test against two snapshots in separate containers."""
+    """在两个独立容器运行同一份测试，按需分别保留两版日志。"""
     filename, separator, selector = test.node_id.partition("::")
     path = PurePosixPath(filename)
     if (
@@ -102,6 +141,6 @@ def run_pair(
         test_file.write_bytes(test.source.encode("utf-8"))
         (tests / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
         return (
-            _run_version(before_dir.resolve(), tests, test, image, timeout_s),
-            _run_version(after_dir.resolve(), tests, test, image, timeout_s),
+            _run_version(before_dir.resolve(), tests, test, image, timeout_s, logs, "before"),
+            _run_version(after_dir.resolve(), tests, test, image, timeout_s, logs, "after"),
         )

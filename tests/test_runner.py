@@ -60,7 +60,6 @@ def test_run_pair_sample(after, expected):
     before, after = run_pair(EXAMPLE / "before", EXAMPLE / after, case, image=IMAGE, timeout_s=30)
     assert (before.outcome, after.outcome) == ("pass", expected)
 
-
 @docker_required
 @pytest.mark.parametrize(
     ("body", "node_id", "reason"),
