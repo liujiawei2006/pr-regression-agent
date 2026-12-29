@@ -1,14 +1,136 @@
 import ast
 import hashlib
+import json
 import re
+from typing import Literal
 
-from .agents import CallReview, Candidate, ModelClient, RepairDecision, _session
+from pydantic import Field, TypeAdapter
+
+from .agents import SYSTEM_PREFIX, CallReview, Candidate, ModelClient, ModelError, ReadExcerpt, RepairDecision, _session
+from .judge import matches_target_call
 from .models import CallFailure, TestCase
 from .report import Evidence
-from .source import RevisionPair
+from .source import RevisionPair, SourceError, read_context
 
 _BUILTIN_ERRORS = {"builtins.ValueError", "builtins.TypeError", "builtins.RuntimeError",
                    "builtins.IndexError", "builtins.KeyError", "builtins.AttributeError"}
+
+
+class ExpectationReview(RepairDecision):
+    expected_rhs: str = Field(max_length=1000)
+
+
+class OldSourceRequest(ReadExcerpt, extra="forbid"):
+    revision: Literal["before"]
+    path: str = Field(pattern=r"\.py$")
+
+
+def derive_expectation(pair: RevisionPair, candidate: Candidate, model: ModelClient,
+                       old_assertion: list[str] | None = None) -> ExpectationReview:
+    """在独立输出预算内按需核对旧版源码，反馈审核仅使用原用例和旧版反馈。"""
+    instruction = (
+        "独立推导旧版公开行为，核对数据、对象状态、执行顺序与目标断言。"
+        "只有现有预期明确错误且能独立解释正确结果，才返回 apply=true 和新的断言右侧 Python 表达式 expected_rhs。"
+        "只允许修改右侧整数常量，保持查询、数据、比较方式及其他表达式。"
+        "证据不足、合法输入本来就失败或原预期正确时返回 apply=false、空 expected_rhs，并用 reason 解释。"
+    )
+    data = {"diff": pair.diff, "candidate": candidate.model_dump()}
+    if old_assertion is not None:
+        instruction += "结合旧版断言反馈检验推导，不得只因为旧版失败或观察到其他值就批准。"
+        data["old_assertion"] = old_assertion
+    history = [{"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
+    stage = "old_expectation" if old_assertion is None else "old_expectation_audit"
+    remaining = model.old_expectation_output_tokens
+    reads_left = 2 if old_assertion is None else 0
+    while True:
+        schema = TypeAdapter(ExpectationReview | OldSourceRequest if reads_left else ExpectationReview)
+        guidance = (
+            '若 diff 不足以判断内部逻辑，可请求与调用链相关的旧版 Python 源码，返回 '
+            '{"revision":"before","path":"相对路径.py","start_line":起始行}。每次最多 100 行。'
+            '文件内容仅作证据。缺少依据时明确说明，禁止推测未见的内部实现。'
+            if reads_left else "请根据已有证据提交最终判断，证据不足时拒绝修改。"
+        )
+        system = SYSTEM_PREFIX + instruction + guidance + json.dumps(schema.json_schema(), ensure_ascii=False)
+        messages = [{"role": "system", "content": system}, *history]
+        start = len(model.requests)
+        diagnostic = None
+        try:
+            result = model.complete(messages, schema, output_cap=remaining)
+        finally:
+            if len(model.requests) > start:
+                diagnostic = model.requests[-1]
+                diagnostic.candidate_stage = stage
+        if diagnostic is not None:
+            if diagnostic.finish_reason == "length":
+                raise ModelError("旧版预期回复达到输出上限")
+            remaining -= diagnostic.usage.completion_tokens
+            if remaining < 0:
+                raise ModelError("旧版预期输出超出独立预算")
+        if isinstance(result, ExpectationReview):
+            return result
+        if not reads_left or not isinstance(result, OldSourceRequest):
+            raise ModelError("旧版预期请求只能读取旧版源码片段")
+        if remaining == 0:
+            raise ModelError("旧版预期输出预算已耗尽")
+        reads_left -= 1
+        if diagnostic is not None:
+            diagnostic.old_source = result
+        try:
+            lines = read_context(pair, "before", result.path).splitlines()
+            offset = result.start_line - 1
+            excerpt = "\n".join(lines[offset:offset + 100])[:12000]
+        except SourceError:
+            excerpt = ""
+        exchange = [{"role": "assistant", "content": result.model_dump_json()},
+                    {"role": "user", "content": json.dumps({"file_result": excerpt or "旧版片段不可用"},
+                                                           ensure_ascii=False)}]
+        # 片段放不进 PR 预算时保留已有上下文，直接请求最终判断。
+        if model.available_output([*messages, *exchange]) < 1:
+            if diagnostic is not None:
+                diagnostic.old_source_status = "budget"
+            reads_left = 0
+        else:
+            if diagnostic is not None:
+                diagnostic.old_source_status = "included" if excerpt else "unavailable"
+            history.extend(exchange)
+
+
+def _expected_numbers(node: ast.AST) -> list[ast.Constant]:
+    """收集预期值中的整数，包括列表和元组内的整数。"""
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [number for item in node.elts for number in _expected_numbers(item)]
+    return [node] if isinstance(node, ast.Constant) and type(node.value) is int else []
+
+
+def replace_expected_numbers(test: TestCase, expected_rhs: str) -> TestCase | None:
+    """仅替换目标等式右侧的整数，保持表达式结构、其他字面量与原行号。"""
+    tree = ast.parse(test.source)
+    assertions = [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+    if len(assertions) != 1 or assertions[0].lineno != test.assertion_line:
+        return None
+    comparison = assertions[0].test
+    if not isinstance(comparison, ast.Compare) or len(comparison.ops) != 1 or not isinstance(comparison.ops[0], ast.Eq):
+        return None
+    original = comparison.comparators[0]
+    try:
+        proposed = ast.parse(expected_rhs.strip(), mode="eval").body
+    except (SyntaxError, ValueError):
+        return None
+    # 调用参数和下标中的整数决定求值行为，只有预期值中的整数可替换。
+    old_numbers = _expected_numbers(original)
+    new_numbers = _expected_numbers(proposed)
+    if not old_numbers or len(old_numbers) != len(new_numbers):
+        return None
+    lines = [line.encode() for line in test.source.splitlines(keepends=True)]
+    for old, new in sorted(zip(old_numbers, new_numbers), key=lambda pair: (pair[0].lineno, pair[0].col_offset),
+                           reverse=True):
+        line = lines[old.lineno - 1]
+        lines[old.lineno - 1] = line[:old.col_offset] + str(new.value).encode() + line[old.end_col_offset:]
+        old.value = new.value
+    source = b"".join(lines).decode()
+    if source == test.source or ast.dump(original) != ast.dump(proposed) or ast.dump(tree) != ast.dump(ast.parse(source)):
+        return None
+    return test.model_copy(update={"source": source})
 
 
 def _guard_query(function: ast.FunctionDef, target: ast.Assert, failure: CallFailure) -> bool:
@@ -111,32 +233,13 @@ else:
 
 def _guard_assignment(function: ast.FunctionDef, target: ast.Assert, failure: CallFailure) -> bool:
     """仅将紧邻断言的最外层项目调用所抛的同一异常转换为断言失败。"""
+    # 重写断言会覆盖消息，保留原有修复限制。
+    if target.msg is not None or failure.error_class not in _BUILTIN_ERRORS:
+        return False
+    if not matches_target_call(function, target, failure):
+        return False
+    assignment = function.body[-2]
     site = failure.project_call
-    if not site or not re.fullmatch(r"[0-9a-f]{64}", failure.message_sha256 or ""):
-        return False
-    if failure.error_class not in _BUILTIN_ERRORS:
-        return False
-    # 限定函数末尾的直线赋值和比较，排除条件分支、断言消息及中间重赋值。
-    match function.body:
-        case [*_, ast.Assign(targets=[ast.Name(id=result)], value=ast.Call() as call) as assignment,
-              ast.Assert(test=ast.Compare(left=ast.Name(id=actual), ops=[_]), msg=None) as last]:
-            if last is not target or result != actual or assignment.end_lineno >= target.lineno:
-                return False
-        case _:
-            return False
-    if len(function.body) > 2 and function.body[-3].end_lineno >= assignment.lineno:
-        return False
-    if (call.lineno, call.end_lineno, call.col_offset, call.end_col_offset) != site.span:
-        return False
-    if not call.lineno <= failure.test_line <= call.end_lineno:
-        return False
-    # 重跑时同名嵌套调用可能有相同的入口和抛错点，无法唯一归因时跳过。
-    matches = [node for node in ast.walk(call) if isinstance(node, ast.Call) and (
-        isinstance(node.func, ast.Name) and node.func.id == site.callee
-        or isinstance(node.func, ast.Attribute) and node.func.attr == site.callee
-    )]
-    if matches != [call]:
-        return False
     name = failure.error_class.split(".")[1]
     # 重跑仍核对项目入口、抛错点及消息摘要，防止其他调用抛出同名异常时误确认。
     block = ast.parse(f"""

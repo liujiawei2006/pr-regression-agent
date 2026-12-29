@@ -7,16 +7,30 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from .agents import (
-    Candidate, ModelClient, ModelError, Refinement, Variant, Variants, enumerate_scenarios,
-    explore_empty_findings, generate_scenario_tests, generate_variants, review,
+    Candidate, ModelClient, ModelError, Refinement, RepairDecision, Variant, Variants, enumerate_scenarios,
+    TriggerCheck, check_trigger, explore_empty_findings, generate_scenario_tests, generate_variants, review,
 )
+from .callers import RetrievalUse, retrieve_callers
+from .dimensions import ScenarioPlan
 from .judge import judge
+from .parameter_positions import enumerate_parameter_positions
 from .preflight import preflight
-from .repair import decide_repair, propose_repair
-from .report import Evidence, Report, write_report
+from .repair import decide_repair, derive_expectation, propose_repair, replace_expected_numbers
+from .report import Evidence, ParameterPositionTrial, Report, write_report
 from .runner import run_pair
 from .source import RevisionPair, SourceError, checkout_pr, read_pr
 from .validation import Validation, validate_source
+
+
+CALLER_RETRIEVAL_ENABLED = False
+
+
+def resolve_caller_retrieval(requested: bool) -> bool:
+    """统一处理旧命令和实验脚本的检索请求，确保报告记录实际开关状态。"""
+    if requested and not CALLER_RETRIEVAL_ENABLED:
+        print("源码检索已关闭，已忽略本次检索请求。", file=sys.stderr)
+        return False
+    return requested
 
 
 def _verify(candidate: Candidate, pair: RevisionPair, report: Report, *, logs: dict[str, str] | None = None) -> Evidence:
@@ -55,12 +69,65 @@ def _verify(candidate: Candidate, pair: RevisionPair, report: Report, *, logs: d
     return entry
 
 
-def _verify_case(candidate: Candidate, pair: RevisionPair, report: Report, model: ModelClient) -> Evidence:
-    """对初始用例和变体统一验证，待验证时最多审核并重跑一次。"""
-    logs = {} if report.mode == "dual" and report.repair_tests else None
+def _verify_case(candidate: Candidate, pair: RevisionPair, report: Report, model: ModelClient, *,
+                 capture_logs: bool = False) -> Evidence:
+    """审核最终执行源码是否覆盖候选前提，保留原始两版结果供复核。"""
+    entry = _execute_case(candidate, pair, report, model, capture_logs=capture_logs or report.check_trigger)
+    if report.check_trigger and entry.before and entry.after and entry.test:
+        # 只传候选触发描述、实际测试与预检环境，避免结果影响审核。
+        try:
+            entry.trigger_check = check_trigger(entry, report.execution_context, model)
+        except ModelError as error:
+            entry.trigger_check = TriggerCheck(verdict="unknown", reason=str(error))
+        if entry.trigger_check.verdict != "matched":
+            entry.status = "待验证"
+            entry.reason = "触发条件未确认：" + entry.trigger_check.reason
+    return entry
+
+
+def _execute_case(candidate: Candidate, pair: RevisionPair, report: Report, model: ModelClient, *,
+                  capture_logs: bool) -> Evidence:
+    """对初始用例和变体执行可选的独立预期推导及一次反馈修复。"""
+    prediction = prediction_error = None
+    if report.mode == "dual" and report.check_old_expectation and candidate.test:
+        try:
+            prediction = derive_expectation(pair, candidate, model).model_dump()
+        except ModelError as error:
+            prediction_error = str(error)
+    repair = report.mode == "dual" and report.repair_tests
+    logs = {} if repair or capture_logs else None
     entry = _verify(candidate, pair, report, logs=logs)
-    if logs is None or entry.status != "待验证":
+    if capture_logs:
+        entry.execution_logs = logs
+    entry.expectation_prediction = prediction or ({"error": prediction_error} if prediction_error else None)
+    if not repair or entry.status != "待验证":
         return entry
+    if (report.check_old_expectation and entry.before and entry.after
+            and entry.before.outcome == entry.after.outcome == "target_assertion_failed"):
+        # 原两版都在目标断言失败才走数值审核，审核材料只取旧版。
+        entry.execution_logs = logs
+        old_lines = [line[:500] for line in logs.get("before", "").splitlines() if line.startswith("E ")][:12]
+        if not old_lines:
+            return entry
+        try:
+            audit = derive_expectation(pair, candidate.model_copy(update={"test": entry.test}), model, old_lines)
+        except ModelError as error:
+            entry.retry_error = str(error)
+            return entry
+        entry.expectation_audit = audit.model_dump()
+        proposed = replace_expected_numbers(entry.test, audit.expected_rhs) if audit.apply else None
+        if proposed is None:
+            return entry
+        entry.proposed_test = proposed
+        retry_logs = {}
+        revised = candidate.model_copy(update={"test": proposed, "expected": audit.expected_rhs})
+        repaired = _verify(revised, pair, report, logs=retry_logs)
+        repaired.execution_logs = retry_logs
+        repaired.initial_attempt = entry
+        repaired.expectation_prediction = prediction
+        repaired.expectation_audit = audit.model_dump()
+        repaired.repair_decision = RepairDecision(apply=True, reason=audit.reason)
+        return repaired
     proposed = propose_repair(entry)
     if proposed is None:
         return entry
@@ -118,18 +185,44 @@ def _select_variants(variants: Variants, count: int, seen_tests: set[str]) -> tu
     return selected, errors
 
 
+def _scenario_sources(pair: RevisionPair, report: Report, entry: Evidence | None = None) -> RetrievalUse | None:
+    """仅在首次枚举时读取快照，同一 PR 的各探索分支复用片段并分别记账。"""
+    if not report.retrieve_callers:
+        return None
+    if report.caller_retrieval is None:
+        report.caller_retrieval = retrieve_callers(pair)
+    if entry is None:
+        use = RetrievalUse(branch="empty_candidates")
+    else:
+        index = next(i for i, candidate in enumerate(report.candidates, 1) if candidate is entry)
+        use = RetrievalUse(branch="related" if entry.status == "已复现" else "both_pass", candidate_index=index)
+    use.snippets = report.caller_retrieval.snippets
+    report.caller_retrieval.uses.append(use)
+    return use
+
+
 def _verify_variants(entry: Evidence, pair: RevisionPair, report: Report, model: ModelClient) -> Evidence:
-    """使用各场景独立的行为预测验证变体，已复现的来源候选始终保留在顶层。"""
+    """按当前场景策略验证变体，并保留初次验证及场景选择证据。"""
     related = entry.status == "已复现"
-    exploration = enumerate_scenarios(pair, entry, entry.before, entry.after, model)
+    retrieval = _scenario_sources(pair, report, entry)
+    # 在首次请求前挂载计划，后续预算不足时仍能查看已完成的步骤。
+    entry.scenario_plan = plan = (
+        ScenarioPlan(risk_ranked=report.risk_ranked_scenarios) if report.structured_scenarios else None
+    )
+    exploration = enumerate_scenarios(pair, entry, entry.before, entry.after, model, retrieval=retrieval, plan=plan,
+                                      context_bytes=report.execution_context.input_bytes())
     entry.exploration = exploration
     if not related:
         entry.refinement = Refinement(same_value=exploration.same_value, changed_condition="尚未找到反例", test=None)
     if not exploration.scenarios:
         return entry
 
-    variants = generate_variants(pair, entry, exploration.scenarios, model, context=report.execution_context)
-    selected, errors = _select_variants(variants, len(exploration.scenarios), {_test_signature(entry.test.source)})
+    variants = generate_variants(pair, entry, exploration.scenarios, model, context=report.execution_context,
+                                 plan=plan, related=related)
+    count = len(plan.selected_ids) if plan else len(exploration.scenarios)
+    selected, errors = _select_variants(variants, count, {_test_signature(entry.test.source)})
+    if plan:
+        plan.accepted_ids = [v.scenario_id for v in selected]
     attempts = []
     for variant in selected:
         index = variant.scenario_id
@@ -137,6 +230,9 @@ def _verify_variants(entry: Evidence, pair: RevisionPair, report: Report, model:
         candidate = Candidate(path=entry.path, line=entry.line, trigger=condition, expected=variant.expected,
                               suspected=variant.suspected, test=variant.test)
         attempt = _verify_case(candidate, pair, report, model)
+        if retrieval:
+            retrieval.record_attempt(index, executed=attempt.before is not None and attempt.after is not None,
+                                     confirmed=attempt.status == "已复现")
         attempt.refinement = Refinement(same_value=exploration.same_value, changed_condition=condition,
                                         test=attempt.test)
         attempts.append(attempt)
@@ -150,16 +246,59 @@ def _verify_variants(entry: Evidence, pair: RevisionPair, report: Report, model:
     # 顶层沿用单个候选的证据格式，避免多个变体被统计成多个独立候选。
     priority = {"已复现": 2, "待验证": 1, "本次未发现": 0}
     best = max(attempts, key=lambda attempt: priority[attempt.status])
-    initial = entry.model_copy(update={"refinement": None, "exploration": None, "retry_error": ""})
+    initial = entry.model_copy(update={"refinement": None, "exploration": None, "scenario_plan": None, "retry_error": ""})
     # 变体自己的修复前证据保留在 attempts 中，顶层 initial_attempt 仍指向初始候选。
     errors = "；".join(filter(None, (best.retry_error, entry.retry_error)))
     return best.model_copy(update={"initial_attempt": initial, "variant_attempts": attempts,
-                                   "exploration": exploration, "retry_error": errors})
+                                   "exploration": exploration, "scenario_plan": plan, "retry_error": errors})
+
+
+def _verify_parameter_positions(pair: RevisionPair, report: Report, model: ModelClient) -> None:
+    """常规审查完成后，用剩余预算验证去重后的原用例参数位置。"""
+    if not report.enumerate_parameter_positions:
+        return
+    pending = list(reversed(report.candidates))
+    seen = set()
+    while pending:
+        entry = pending.pop()
+        pending.extend(reversed(entry.variant_attempts))
+        if entry.initial_attempt:
+            # 修复或变体提升后的报告节点仍以实际执行的原件为搬移来源。
+            pending.append(entry.initial_attempt)
+            continue
+        if not (entry.test and entry.before and entry.after):
+            continue
+        signature = _test_signature(entry.test.source)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        trial = ParameterPositionTrial(original_test=entry.test)
+        try:
+            positions = enumerate_parameter_positions(pair, entry.test, model)
+        except ModelError as error:
+            trial.error = str(error)
+            report.parameter_position_trials.append(trial)
+            continue
+        if not positions:
+            continue
+        report.parameter_position_trials.append(trial)
+        for move, reason, test in positions:
+            candidate = Candidate(path=entry.path, line=entry.line, trigger=move,
+                                  expected=entry.expected, suspected=reason, test=test)
+            trial.variants.append(_verify_case(candidate, pair, report, model, capture_logs=True))
 
 
 def review_snapshot(pair: RevisionPair, report: Report, model: ModelClient) -> None:
-    """在需要执行测试时先核验双版环境，再分析固定快照并按结果探索或修复。"""
+    """核验双版环境并按报告配置执行固定快照的审查、探索与修复。"""
     report.before_sha, report.after_sha = pair.before_sha, pair.after_sha
+    # 旧实验脚本会直接构造 Report 并绕过 CLI 参数解析。
+    report.retrieve_callers = resolve_caller_retrieval(report.retrieve_callers)
+    report.risk_ranked_scenarios = report.mode == "dual" and report.risk_ranked_scenarios
+    report.structured_scenarios = report.mode == "dual" and (report.structured_scenarios or report.risk_ranked_scenarios)
+    report.check_old_expectation = report.mode == "dual" and report.check_old_expectation
+    report.check_trigger = report.mode == "dual" and report.check_trigger
+    report.enumerate_parameter_positions = report.mode == "dual" and report.enumerate_parameter_positions
+    report.caller_retrieval = None
     if report.mode != "diff":
         # 在首次模型请求前拦截环境故障，避免将无法执行的审查计作未发现。
         report.execution_context = preflight(pair.before_dir, pair.after_dir, image=report.image)
@@ -170,13 +309,21 @@ def review_snapshot(pair: RevisionPair, report: Report, model: ModelClient) -> N
     try:
         candidates = review(pair, report.mode, model, context=report.execution_context)
         if report.mode == "dual" and not candidates:
-            # 先保存完整枚举，测试生成失败时仍能追溯未执行的场景。
-            report.public_scenarios = explore_empty_findings(pair, model, context=report.execution_context)
+            retrieval = _scenario_sources(pair, report)
+            report.scenario_plan = plan = (
+                ScenarioPlan(risk_ranked=report.risk_ranked_scenarios) if report.structured_scenarios else None
+            )
+            report.public_scenarios = explore_empty_findings(pair, model, context=report.execution_context,
+                                                             retrieval=retrieval, plan=plan)
             scenarios = report.public_scenarios.scenarios
             if not scenarios:
                 return
-            variants = generate_scenario_tests(pair, report.public_scenarios, model, context=report.execution_context)
-            selected, errors = _select_variants(variants, len(scenarios), set())
+            variants = generate_scenario_tests(pair, report.public_scenarios, model,
+                                               context=report.execution_context, plan=plan)
+            count = len(plan.selected_ids) if plan else len(scenarios)
+            selected, errors = _select_variants(variants, count, set())
+            if plan:
+                plan.accepted_ids = [v.scenario_id for v in selected]
             report.reason = "；".join(errors)
             for variant in selected:
                 scenario = scenarios[variant.scenario_id - 1]
@@ -184,12 +331,19 @@ def review_snapshot(pair: RevisionPair, report: Report, model: ModelClient) -> N
                                       expected=variant.expected, suspected=variant.suspected, test=variant.test)
                 entry = _verify_case(candidate, pair, report, model)
                 entry.public_scenario_id = variant.scenario_id
+                if retrieval:
+                    retrieval.record_attempt(variant.scenario_id,
+                                             executed=entry.before is not None and entry.after is not None,
+                                             confirmed=entry.status == "已复现")
                 report.candidates.append(entry)
+            _verify_parameter_positions(pair, report, model)
             # 补充场景与既有变体一样只验证一轮，避免递归探索。
             return
         for candidate in candidates:
             entry = _verify_case(candidate, pair, report, model)
             report.candidates.append(entry)
+            if entry.trigger_check and entry.trigger_check.verdict != "matched":
+                continue
             if entry.repair_decision is not None or entry.retry_error:
                 # 修复后的结果不能作为新场景的起点。
                 continue
@@ -209,6 +363,7 @@ def review_snapshot(pair: RevisionPair, report: Report, model: ModelClient) -> N
                 _verify_variants(related_source, pair, report, model)
             except ModelError as error:
                 related_source.retry_error = str(error)
+        _verify_parameter_positions(pair, report, model)
     finally:
         # 模型在后续请求失败时，先前成功请求的用量仍属于本轮。
         report.input_tokens, report.output_tokens = model.input_tokens, model.output_tokens
@@ -220,19 +375,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="验证 Python PR 的功能回归")
     parser.add_argument("url", metavar="PR_URL")
     parser.add_argument("--mode", choices=("diff", "single", "dual"), default="dual")
+    parser.add_argument("--check-trigger", action="store_true", help="仅 dual：审核实际用例是否满足候选触发条件")
+    parser.add_argument("--structured-scenarios", action="store_true", help="仅 dual：启用结构化场景组合")
+    parser.add_argument("--risk-ranked-scenarios", action="store_true", help="仅 dual：启用结构化组合与五维风险排序")
+    parser.add_argument("--check-old-expectation", action="store_true", help="仅 dual：独立推导旧版预期，配合 --repair-tests 审核数值预期")
+    parser.add_argument("--enumerate-parameter-positions", action="store_true", help="仅 dual：验证空过滤参数的其他调用位置")
     parser.add_argument("--explore-related", action="store_true",
                         help="仅 dual：对首个直接复现的候选追加一轮关联场景验证")
+    parser.add_argument("--retrieve-callers", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--repair-tests", action="store_true",
                         help="仅 dual：对符合条件的待验证用例尝试一次执行反馈修复")
     parser.add_argument("--image", default="pr-regression-test")
     parser.add_argument("--output", type=Path, default=Path("report.json"))
     args = parser.parse_args(argv)
+    if args.check_trigger and args.mode != "dual":
+        parser.error("--check-trigger 仅支持 dual 模式")
+    if args.risk_ranked_scenarios and args.mode != "dual":
+        parser.error("--risk-ranked-scenarios 仅支持 dual 模式")
+    if args.structured_scenarios and args.mode != "dual":
+        parser.error("--structured-scenarios 仅支持 dual 模式")
+    if args.check_old_expectation and args.mode != "dual":
+        parser.error("--check-old-expectation 仅支持 dual 模式")
+    if args.enumerate_parameter_positions and args.mode != "dual":
+        parser.error("--enumerate-parameter-positions 仅支持 dual 模式")
     if args.explore_related and args.mode != "dual":
         parser.error("--explore-related 仅支持 dual 模式")
+    if args.retrieve_callers and args.mode != "dual":
+        parser.error("--retrieve-callers 仅支持 dual 模式")
     if args.repair_tests and args.mode != "dual":
         parser.error("--repair-tests 仅支持 dual 模式")
     report = Report(url=args.url, mode=args.mode, image=args.image, explore_related=args.explore_related,
-                    repair_tests=args.repair_tests)
+                    structured_scenarios=args.structured_scenarios or args.risk_ranked_scenarios,
+                    risk_ranked_scenarios=args.risk_ranked_scenarios,
+                    check_old_expectation=args.check_old_expectation,
+                    check_trigger=args.check_trigger,
+                    enumerate_parameter_positions=args.enumerate_parameter_positions,
+                    repair_tests=args.repair_tests, retrieve_callers=resolve_caller_retrieval(args.retrieve_callers))
     started = monotonic()
     try:
         report.pr = read_pr(args.url)
@@ -253,6 +431,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"{report.status}（{len(report.candidates)} 个候选）  {args.output}")
     for entry in report.candidates:
         print(f"  {entry.status}  {entry.path}:{entry.line}  {entry.suspected}")
+    for trial in report.parameter_position_trials:
+        for variant in trial.variants:
+            print(f"  {variant.status}  {variant.trigger}")
     if report.reason:
         print(report.reason)
     return 0

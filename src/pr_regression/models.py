@@ -2,7 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-Outcome = Literal["pass", "target_assertion_failed", "unverified"]
+Outcome = Literal["pass", "target_assertion_failed", "target_call_failed", "unverified"]
 Status = Literal["已复现", "本次未发现", "待验证"]
 
 

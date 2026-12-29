@@ -10,7 +10,7 @@ import json
 from pydantic import BaseModel, Field, TypeAdapter, model_validator
 
 from pr_regression.agents import Mode, ModelClient, ModelError
-from pr_regression.cli import review_snapshot
+from pr_regression.cli import resolve_caller_retrieval, review_snapshot
 from pr_regression.report import Evidence, Report, write_report
 from pr_regression.source import SourceError, checkout_pr, read_pr
 
@@ -55,6 +55,8 @@ class Metrics(BaseModel):
     reproduced: int = 0
     unverified_cases: int = 0
     unverified_reports: int = 0
+    parameter_position_variants: int = 0
+    parameter_position_confirmed: int = 0
     duration_ms: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -83,6 +85,9 @@ def summarize(cases: list[LabeledCase], reports: list[Report]) -> dict[str, Metr
         totals.output_tokens += report.output_tokens
         totals.unverified_reports += report.status == "待验证"
         totals.failed_runs += bool(report.reason)
+        for trial in report.parameter_position_trials:
+            totals.parameter_position_variants += len(trial.variants)
+            totals.parameter_position_confirmed += sum(variant.status == "已复现" for variant in trial.variants)
         if case.label == "unverified":
             # 此类样例缺少可判定的真值，不作为误报或检出的依据。
             totals.unverified_cases += 1
@@ -110,7 +115,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cases", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=Path("evaluation/results"))
     parser.add_argument("--image", default="pr-regression-test")
+    parser.add_argument("--structured-scenarios", action="store_true", help="仅对 dual 使用结构化场景组合")
+    parser.add_argument("--risk-ranked-scenarios", action="store_true", help="仅对 dual 启用结构化组合与五维风险排序")
+    parser.add_argument("--check-old-expectation", action="store_true", help="仅对 dual 独立推导旧版预期")
+    parser.add_argument("--check-trigger", action="store_true", help="仅对 dual 审核实际用例是否满足候选触发条件")
+    parser.add_argument("--enumerate-parameter-positions", action="store_true", help="仅对 dual 验证空过滤参数的其他调用位置")
+    parser.add_argument("--repair-tests", action="store_true", help="仅对 dual 启用执行反馈修复")
+    parser.add_argument("--retrieve-callers", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    args.structured_scenarios |= args.risk_ranked_scenarios
+    args.retrieve_callers = resolve_caller_retrieval(args.retrieve_callers)
     cases = TypeAdapter(list[LabeledCase]).validate_json(args.cases.read_bytes())
     if not cases or len({case.url for case in cases}) != len(cases):
         parser.error("批次需要至少一个样例，且 PR URL 必须唯一")
@@ -136,6 +150,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reason = str(error)
             for mode in MODES:
                 report = Report(url=case.url, pr=pr, mode=mode, image=args.image,
+                                structured_scenarios=mode == "dual" and args.structured_scenarios,
+                                risk_ranked_scenarios=mode == "dual" and args.risk_ranked_scenarios,
+                                check_old_expectation=mode == "dual" and args.check_old_expectation,
+                                check_trigger=mode == "dual" and args.check_trigger,
+                                enumerate_parameter_positions=mode == "dual" and args.enumerate_parameter_positions,
+                                repair_tests=mode == "dual" and args.repair_tests,
+                                retrieve_callers=mode == "dual" and args.retrieve_callers,
                                 before_sha=pair.before_sha if pair else None,
                                 after_sha=pair.after_sha if pair else None, reason=reason or config_error)
                 started = monotonic()
@@ -151,7 +172,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reports.append(report)
     metrics = summarize(cases, reports)
     summary = {"model": config.name if config else None, "token_budget": config.budget if config else None,
-               "image": args.image, "metrics": {mode: counts.model_dump() for mode, counts in metrics.items()}}
+               "image": args.image, "retrieve_callers": args.retrieve_callers,
+               "structured_scenarios": args.structured_scenarios,
+               "risk_ranked_scenarios": args.risk_ranked_scenarios,
+               "check_old_expectation": args.check_old_expectation, "repair_tests": args.repair_tests,
+               "check_trigger": args.check_trigger,
+               "enumerate_parameter_positions": args.enumerate_parameter_positions,
+               "metrics": {mode: counts.model_dump() for mode, counts in metrics.items()}}
     (batch / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(batch.resolve())
     print(json.dumps(summary, ensure_ascii=False, indent=2))

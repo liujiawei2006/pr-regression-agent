@@ -1,3 +1,4 @@
+import ast
 import json
 from io import BytesIO
 from pathlib import Path
@@ -10,7 +11,9 @@ from pydantic import ValidationError
 
 from pr_regression import agents, cli, source
 from pr_regression.models import RunResult
+from pr_regression.parameter_positions import PositionTargets
 from pr_regression.preflight import ExecutionContext, RuntimeInfo
+from pr_regression.repair import ExpectationReview
 from pr_regression.source import PullRequest, RevisionPair, SourceError
 
 
@@ -18,6 +21,53 @@ TEST = {"source": "def test_value():\n    assert True\n", "node_id": "test_case.
 FINDING = {"path": "qa.py", "line": 7, "trigger": "空结果", "expected": "提示资料不足", "suspected": "提示消失"}
 PREDICTION = {"expected": "返回 3", "suspected": "计数可能变为 2"}
 PUBLIC_SCENARIO = {"path": "qa.py", "line": 7, "trigger": "空结果", "rationale": "检验空结果分支的提示"}
+
+
+@pytest.mark.parametrize("configuration", ["off", "enabled", "unknown"])
+def test_parameter_position_experiment(app, configuration):
+    """验证开关仅追加受审核的参数变体并保留原始证据，非法编号不影响常规结果。"""
+    model, run = app
+    source = (
+        "def test_value():\n"
+        "    下标 = Count('id', filter=Q())\n"
+        "    total = Sum(下标)\n"
+        "    unsafe = Sum(下标, **extra)\n"
+        "    assert total == 3\n"
+    )
+    test = {**TEST, "source": source, "assertion_line": 5}
+    passed = RunResult(outcome="pass", duration_ms=1, detail="")
+    failed = RunResult(outcome="target_assertion_failed", duration_ms=1, detail="")
+    cli.run_pair.side_effect = [(passed, passed), (passed, failed)]
+    model.complete.side_effect = [
+        agents.Findings(candidates=[agents.Candidate(**FINDING, test=TEST)]),
+        agents.Verification(test=test),
+        agents.Exploration(same_value="", scenarios=[]),
+        PositionTargets(targets=[dict(call_id=3 if configuration != "unknown" else 99, reason="Sum 支持过滤参数")]),
+    ]
+    flags = ["--enumerate-parameter-positions"] if configuration != "off" else []
+    report = run("--mode", "dual", *flags)
+    assert report["enumerate_parameter_positions"] == bool(flags)
+    assert report["candidates"][0]["test"] == test
+    assert report["status"] == ("已复现" if configuration == "enabled" else "本次未发现")
+    if configuration == "off":
+        assert report["parameter_position_trials"] == []
+        assert model.complete.call_count == 3 and cli.run_pair.call_count == 1
+        return
+    payload = json.loads(model.complete.call_args.args[0][-1]["content"])
+    assert payload["calls"]["3"]["call"] == "Sum(下标)"
+    assert "Sum(下标, **extra)" not in [call["call"] for call in payload["calls"].values()]
+    trial, = report["parameter_position_trials"]
+    assert trial["original_test"] == test
+    if configuration == "unknown":
+        assert trial["error"] and not trial["variants"] and cli.run_pair.call_count == 1
+        return
+    variant, = trial["variants"]
+    assert cli.run_pair.call_count == 2 and variant["status"] == "已复现"
+    original = ast.parse(source.replace("Count('id', filter=Q())", "Count('id')").replace(
+        "total = Sum(下标)", "total = Sum(下标, filter=Q())"))
+    assert ast.dump(ast.parse(variant["test"]["source"])) == ast.dump(original)
+    assert variant["test"]["assertion_line"] == next(
+        n.lineno for n in ast.walk(ast.parse(variant["test"]["source"])) if isinstance(n, ast.Assert))
 
 
 @pytest.fixture
@@ -582,6 +632,17 @@ def test_empty_candidates_no_scenarios(app):
     agents.read_context.assert_not_called()
 
 
+def test_disabled_caller_flag(app, capsys):
+    """验证兼容旧命令时明确提示检索已关闭，仍仅用 diff 完成空候选枚举。"""
+    model, run = app
+    model.complete.side_effect = [agents.Findings(candidates=[]), agents.PublicScenarios(scenarios=[])]
+    report = run("--retrieve-callers", "--explore-related", "--repair-tests")
+    assert "源码检索已关闭" in capsys.readouterr().err
+    assert not report["retrieve_callers"] and report["caller_retrieval"] is None
+    assert report["explore_related"] and report["repair_tests"]
+    assert json.loads(model.complete.call_args.args[0][1]["content"]) == {"diff": "patch"}
+
+
 def test_empty_candidates_budget(app):
     """验证额度不足时不发枚举请求，也不把预算错误计为未发现。"""
     model, run = app
@@ -590,6 +651,180 @@ def test_empty_candidates_budget(app):
     report = run()
     assert report["status"] == "待验证" and "预算不足" in report["reason"]
     model.complete.assert_called_once()
+
+
+@pytest.mark.parametrize("branch", ["empty_candidates", "both_pass", "related"])
+@pytest.mark.parametrize("risk_ranked", [False, True])
+def test_structured_scenarios(app, branch, risk_ranked):
+    """验证三种探索分支保留场景编号、对象状态及可选风险评分。"""
+    model, run = app
+    empty = branch == "empty_candidates"
+    replies = [agents.Findings(candidates=[] if empty else [FINDING])]
+    if not empty:
+        replies.append(agents.Verification(test=TEST))
+    values = [dict(id=f"v{i}", dimension="input_boundary", value=f"边界{i}") for i in range(1, 6)]
+    proposals = [dict(PUBLIC_SCENARIO, combination_id=i, trigger=f"调用{i}", data_setup="",
+                      prior_object_state="重新读取前缓存已被清空")
+                 for i in range(5, 0, -1)]
+    changed = dict(TEST, source=TEST["source"].replace("True", "1 == 1"))
+    # 模型返回的第五项超出实际送测范围，第三项仍应按排序后的编号匹配。
+    replies.append(agents.Dimensions(values=values, interactions=[], same_value="原条件"))
+    if risk_ranked:
+        replies.append(agents.ScenarioRiskScores(scores=[
+            dict(id=f"v{i}", change=2 if i == 5 else 0, intent=0, indirect=0, compat=0, coverage={},
+                 reason="由差异确定", test_evidence="无可见覆盖") for i in range(1, 6)
+        ]))
+    replies.extend([agents.Proposals(scenarios=proposals),
+                    agents.Variants(variants=[dict(PREDICTION, scenario_id=i, test=changed) for i in (5, 3)])])
+    model.complete.side_effect = replies
+    passed = RunResult(outcome="pass", duration_ms=1, detail="")
+    failed = RunResult(outcome="target_assertion_failed", duration_ms=1, detail="")
+    cli.run_pair.return_value = (passed, failed if branch == "related" else passed)
+    flag = "--risk-ranked-scenarios" if risk_ranked else "--structured-scenarios"
+    report = run(flag, "--explore-related")
+    assert report["structured_scenarios"] and model.complete.call_count == len(replies)
+    assert report["risk_ranked_scenarios"] is risk_ranked
+    sent = json.loads(model.complete.call_args.args[0][1]["content"])["scenarios"]
+    assert list(sent) == ["1", "2", "3"]
+    assert sent["3"]["conditions"] == {"input_boundary": "边界2" if risk_ranked else "边界3"}
+    assert sent["3"]["prior_object_state"] == "重新读取前缓存已被清空"
+    assert "prior_object_state 非空时" in model.complete.call_args.args[0][0]["content"]
+    entry, = report["candidates"]
+    plan = (report if empty else entry)["scenario_plan"]
+    if risk_ranked:
+        assert plan["risk_scores"]["scores"][-1]["id"] == "v5"
+        assert plan["coverage_ranked_value_ids"][0] == ["v1"] and plan["combinations"][0]["value_ids"] == ["v5"]
+    assert plan["selected_ids"] == [1, 2, 3] and plan["accepted_ids"] == [3]
+    assert (entry if empty else entry["variant_attempts"][0])["trigger"] == "调用3"
+    assert cli.run_pair.call_count == (1 if empty else 2)
+
+
+def test_risk_ranking_rejects_unknown_scores(app, monkeypatch):
+    """验证连续两次评分编号不全时保留维度和校验依据，停止场景核查。"""
+    _, run = app
+    replies = [
+        agents.Findings(candidates=[]),
+        agents.Dimensions(values=[dict(id="v", dimension="input_boundary", value="空")], interactions=[]),
+        agents.ScenarioRiskScores(scores=[]),
+        agents.ScenarioRiskScores(scores=[]),
+    ]
+    model = agents.ModelClient("https://model.example", "fixture", "", 144000)
+    monkeypatch.setattr(cli.ModelClient, "from_env", Mock(return_value=model))
+    monkeypatch.setattr(agents, "urlopen", Mock(side_effect=[BytesIO(json.dumps({
+        "choices": [{"message": {"content": item.model_dump_json()}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+    }).encode()) for item in replies]))
+    report = run("--risk-ranked-scenarios")
+    assert len(model.requests) == 4 and model.requests[-1].correction_of == 3
+    assert "未完整覆盖" in model.requests[-1].validation_issues[0]["message"]
+    assert report["scenario_plan"]["dimensions"]["values"][0]["id"] == "v"
+    assert report["public_scenarios"] is None
+    cli.run_pair.assert_not_called()
+
+
+def test_structured_binding_expansion():
+    """验证前提触发两个位置及依赖核查，正确位置随场景送测。"""
+    values = [dict(id="p", dimension="prior_operation", value="prepare"),
+              dict(id="x", dimension="input_boundary", value="空", requires=["p"]),
+              dict(id="c", dimension="consumer", value="finish")]
+    dims = agents.Dimensions(values=values, interactions=[dict(value_ids=["x", "c"], reason="检查输入")])
+    base = dict(PUBLIC_SCENARIO, data_setup="", prior_object_state="已准备",
+                result_dependency="state_only", dependency_detail="独立输入")
+    replies = [dims, agents.Proposals(scenarios=[
+        dict(base, combination_id=1, argument_binding="prior", trigger="错误改绑", argument_detail="prepare"),
+        dict(base, combination_id=2, argument_binding="prior", trigger="prepare(Expr(x)).finish(y)",
+             argument_detail="prepare.expr"),
+        dict(base, combination_id=1, argument_binding="consumer", trigger="e=Expr(x); prepare().finish(e)",
+             argument_detail="finish.expr"),
+    ])]
+    model = Mock(requests=[], max_output_tokens=4096)
+    model.available_output.return_value = 144000
+    model.complete.side_effect = replies
+    plan = agents.ScenarioPlan()
+    agents._plan_scenarios(model, {"diff": "patch"}, "both_pass", plan, 0)
+    messages = model.complete.call_args.args[0]
+    assert "分别构造独立表达式" in messages[0]["content"]
+    assert json.loads(messages[1]["content"])["dependency_checks"]["1"] == ["uses_result", "state_only"]
+    sent = json.loads(messages[1]["content"])["combinations"]
+    assert sent["1"]["prerequisite_ids"] == ["p"]
+    assert sent["1"]["argument_binding"] == "consumer"
+    assert sent["2"] == dict(sent["1"], argument_binding="prior")
+    assert plan.rejected == ["组合 1 参数作用位置不符"]
+    assert [v["argument_detail"] for v in plan.test_inputs().values()] == ["finish.expr", "prepare.expr"]
+
+
+def test_dependency_skip_correction(monkeypatch):
+    """验证缺少依赖路径时仅补正一次，跳过原因和 diff 行号随计划保存。"""
+    dims = agents.Dimensions(values=[dict(id="p", dimension="prior_operation", value="prepare")], interactions=[])
+    plan = agents.ScenarioPlan(dimensions=dims, combinations=agents.build_combinations(dims))
+    plan.enumerate_dependencies()
+    item = dict(PUBLIC_SCENARIO, combination_id=1, data_setup="", prior_object_state="已准备",
+                result_dependency="state_only", dependency_detail="独立读取")
+    skip = dict(combination_id=1, result_dependency="uses_result", reason="无返回值",
+                kind="incompatible", evidence_lines=[2])
+    replies = [json.dumps(dict(scenarios=[item], skipped=items)) for items in ([], [skip])]
+    monkeypatch.setattr(agents, "urlopen", Mock(side_effect=[BytesIO(json.dumps({
+        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+    }).encode()) for content in replies]))
+    client = agents.ModelClient("https://model.example", "fixture", "", 144000)
+    agents._check_combinations(client, {"diff": "header\n+return None"}, "both_pass", plan, 0)
+    first, second = client.requests
+    assert "uses_result" in first.validation_issues[0]["message"] and second.correction_of == 1
+    assert plan.skipped[0].model_dump() == skip
+    assert plan.test_inputs()[1]["result_dependency"] == "state_only"
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "unknown", "coverage"])
+def test_risk_number_correction(monkeypatch, fault):
+    """验证重复、错号及空消费集合的错误覆盖均能纠错一次并保留诊断。"""
+    item = dict(id="i", change=1, intent=0, indirect=0, compat=1, coverage={}, reason="输入", test_evidence="无")
+    invalid = {"duplicate": [item, item], "unknown": [dict(item, id="other")],
+               "coverage": [dict(item, coverage={"i": 1})]}[fault]
+    replies = [json.dumps(dict(scores=items)) for items in (invalid, [item])]
+    monkeypatch.setattr(agents, "urlopen", Mock(side_effect=[BytesIO(json.dumps({
+        "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+    }).encode()) for text in replies]))
+    model = agents.ModelClient("https://model.example", "fixture", "", 144000)
+    scores = agents._scenario_request(model, "评分", {"inputs": {"i": "空"}, "consumers": {}},
+                                      agents.ScenarioRiskScores)
+    assert scores.scores[0].model_dump() == item
+    first, retry = model.requests
+    assert first.invalid_reply == replies[0] and retry.correction_of == 1
+    assert retry.candidate_stage == "scenario_risk"
+
+
+def test_structured_budget_preserves_dimensions(app):
+    """验证结构化组合核查预算不足时保留已提取维度并停止请求。"""
+    model, run = app
+    model.available_output.side_effect = [64000, 64000, 1]
+    model.complete.side_effect = [agents.Findings(candidates=[]), agents.Dimensions(
+        values=[dict(id="one", dimension="input_boundary", value="空")], interactions=[])]
+    report = run("--structured-scenarios")
+    assert "预算不足" in report["reason"] and model.complete.call_count == 2
+    assert report["scenario_plan"]["combinations"][0]["value_ids"] == ["one"]
+
+
+def test_empty_candidates_can_select_fifth_scenario(app):
+    """验证空候选分支将全部五个场景交给模型，并允许只验证第五个场景。"""
+    model, run = app
+    scenarios = [dict(PUBLIC_SCENARIO, trigger=f"调用{i}") for i in range(1, 6)]
+    model.complete.side_effect = [
+        agents.Findings(candidates=[]),
+        agents.PublicScenarios(scenarios=scenarios),
+        agents.Variants(variants=[{"scenario_id": 5, **PREDICTION, "test": TEST}]),
+    ]
+    passed = RunResult(outcome="pass", duration_ms=1, detail="")
+    cli.run_pair.return_value = (passed, passed)
+    report = run()
+    assert not report["structured_scenarios"] and report["scenario_plan"] is None
+    entry, = report["candidates"]
+    sent = json.loads(model.complete.call_args.args[0][1]["content"])
+    assert list(sent["scenarios"].values()) == scenarios
+    assert entry["public_scenario_id"] == 5 and entry["trigger"] == "调用5"
+    assert model.complete.call_count == 3
+    cli.run_pair.assert_called_once()
 
 
 def test_empty_candidates_preserve_scenarios(app):
@@ -741,10 +976,11 @@ def test_related_exploration_stops_without_variants(app, exhausted):
 
 
 @pytest.mark.parametrize("mode", ["diff", "single"])
-def test_related_exploration_requires_dual(mode):
-    """验证其他审查模式在访问 PR 前拒绝关联探索参数。"""
+@pytest.mark.parametrize("flag", ["--explore-related", "--structured-scenarios", "--risk-ranked-scenarios"])
+def test_related_exploration_requires_dual(mode, flag):
+    """验证其他审查模式在访问 PR 前拒绝关联探索和结构化组合参数。"""
     with pytest.raises(SystemExit) as error:
-        cli.main(["https://github.com/owner/repo/pull/1", "--mode", mode, "--explore-related"])
+        cli.main(["https://github.com/owner/repo/pull/1", "--mode", mode, flag])
     assert error.value.code == 2
 
 
@@ -867,6 +1103,49 @@ def test_dual_repair_once(app, outcome):
                                 "target_assertion_failed": "已复现"}[outcome]
 
 
+@pytest.mark.parametrize("repair", [False, True])
+def test_old_expectation_uses_only_baseline_feedback(app, repair):
+    """验证独立推导先于执行，且仅在启用修复时用旧版反馈审核并双版重跑。"""
+    model, run = app
+    original = dict(TEST, source="def test_value():\n    assert read() == 6\n")
+    decision = ExpectationReview(apply=True, expected_rhs="3", reason="按分组求和为 3")
+    model.complete.side_effect = [
+        agents.Findings(candidates=[FINDING]), agents.Verification(test=original), decision, decision,
+    ]
+    failed = RunResult(outcome="target_assertion_failed", duration_ms=1, detail="")
+    passed = RunResult(outcome="pass", duration_ms=1, detail="")
+
+    def run_versions(*args, logs=None, **kwargs):
+        """提供可区分的两版反馈并核对首次执行前已完成独立推导。"""
+        if args[2].source == original["source"]:
+            assert model.complete.call_count == 3
+            if logs is not None:
+                logs.update(before="E       assert 3 == 6", after="E       assert 4 == 6")
+            return failed, failed
+        assert args[2].source == original["source"].replace("6", "3")
+        return passed, failed
+
+    cli.run_pair.side_effect = run_versions
+    flags = ["--check-old-expectation"]
+    if repair:
+        flags.append("--repair-tests")
+    report = run(*flags)
+    assert report["check_old_expectation"]
+    entry, = report["candidates"]
+    assert entry["expectation_prediction"]["expected_rhs"] == "3"
+    assert "old_assertion" not in json.loads(model.complete.call_args_list[2].args[0][1]["content"])
+    if repair:
+        payload = json.loads(model.complete.call_args.args[0][1]["content"])
+        assert payload["old_assertion"] == ["E       assert 3 == 6"]
+        assert "4 == 6" not in json.dumps(payload)
+        assert entry["initial_attempt"]["test"] == original
+        assert entry["expectation_audit"]["apply"]
+        assert report["confirmation_counts"]["执行反馈修复后确认"] == 1
+    else:
+        assert model.complete.call_count == 3 and cli.run_pair.call_count == 1
+        assert entry["test"] == original and entry["expectation_audit"] is None
+
+
 @pytest.mark.parametrize("reject", [True, False, None])
 def test_repair_rejected_or_invalid(app, reject):
     """验证默认不请求修复，启用后拒绝或格式错误也保留首轮结果。"""
@@ -891,3 +1170,123 @@ def test_repair_rejected_or_invalid(app, reject):
         assert entry["repair_decision"]["reason"] == "影响输入"
     else:
         assert entry["retry_error"] == "格式错误"
+
+
+@pytest.mark.parametrize("change", ["requires", "excludes", "interaction", "value", "subset"])
+def test_dimension_correction_semantics(monkeypatch, change):
+    """验证纠错允许缩减冲突交互，拒绝替换端点、篡改依赖或改写原取值。"""
+    values = [dict(id="a", dimension="consumer", value="read", requires=["missing"]),
+              dict(id="b", dimension="consumer", value="write"),
+              dict(id="x", dimension="input_boundary", value="空"),
+              dict(id="y", dimension="object_state", value="缓存")]
+    original = json.dumps(dict(values=values, interactions=[dict(value_ids=["a", "b", "x"], reason="冲突")]))
+    values[0].pop("requires")
+    if change in ("requires", "excludes"):
+        values[0][change] = ["y"]
+    elif change == "value":
+        values[0]["value"] = "reset"
+    ids = ["a", "y" if change == "interaction" else "x"]
+    corrected = json.dumps(dict(values=values, interactions=[dict(value_ids=ids, reason="缩减")]))
+    monkeypatch.setattr(agents, "urlopen", Mock(side_effect=[BytesIO(json.dumps({
+        "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+    }).encode()) for text in [original, corrected]]))
+    model = agents.ModelClient("https://model.example", "fixture", "", 144000)
+    args = (model, "维度", {}, agents.Dimensions)
+    if change == "subset":
+        assert agents._scenario_request(*args).interactions[0].value_ids == ids
+    else:
+        with pytest.raises(agents.ReplyFormatError):
+            agents._scenario_request(*args)
+        assert model.requests[-1].invalid_reply == corrected
+        assert "纠错" in model.requests[-1].validation_issues[0]["message"]
+    assert len(model.requests) == 2 and model.requests[-1].correction_of == 1
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_dimension_correction_preserves_reply(monkeypatch, corrected):
+    """验证重复编号改名后保留取值、原文和计量，连续失败也只纠错一次。"""
+    invalid = json.dumps({"values": [{"id": "x", "dimension": "consumer", "value": "read"}] * 2,
+                          "interactions": []})
+    replies = [invalid, invalid.replace('"x"', '"y"', 1) if corrected else invalid]
+    transport = Mock(side_effect=[BytesIO(json.dumps({
+        "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+    }).encode()) for text in replies])
+    monkeypatch.setattr(agents, "urlopen", transport)
+    model = agents.ModelClient("https://model.example", "fixture", "", 144000)
+    args = (model, "提取维度", {"diff": "patch"}, agents.Dimensions, "both_pass")
+    if corrected:
+        assert [v.id for v in agents._scenario_request(*args).values] == ["y", "x"]
+    else:
+        with pytest.raises(agents.ReplyFormatError):
+            agents._scenario_request(*args)
+    first, retry = model.requests
+    assert first.invalid_reply == invalid and first.validation_issues[0]["path"] == "$"
+    assert "取值编号重复" in first.validation_issues[0]["message"]
+    assert retry.correction_of == 1 and retry.candidate_stage == first.candidate_stage == "scenario_dimensions"
+    assert model.input_tokens == 200 and model.output_tokens == 40
+    messages = json.loads(transport.call_args.args[0].data)["messages"]
+    assert messages[-2]["content"] == invalid and "取值编号重复" in messages[-1]["content"]
+
+
+@pytest.mark.parametrize("outcome,verdict,status", [
+    ("pass", "mismatch", "待验证"),
+    ("target_assertion_failed", "unknown", "待验证"),
+    ("target_assertion_failed", "matched", "已复现"),
+])
+def test_trigger_check_preserves_outcomes(app, outcome, verdict, status):
+    """验证触发条件不符或无法确认时保留两版结果，并阻止误确认和双通过探索。"""
+    model, run = app
+    model.complete.side_effect = [
+        agents.Findings(candidates=[dict(FINDING, trigger="关闭缓存后读取")]),
+        agents.Verification(test=TEST), agents.TriggerCheck(verdict=verdict, reason="核查配置"),
+    ]
+    cli.run_pair.return_value = (RunResult(outcome="pass", duration_ms=1, detail=""),
+                                 RunResult(outcome=outcome, duration_ms=1, detail=""))
+    report = run("--check-trigger")
+    entry, = report["candidates"]
+    assert report["check_trigger"] and entry["trigger_check"]["verdict"] == verdict
+    assert entry["status"] == report["status"] == status
+    assert entry["after"]["outcome"] == outcome and model.complete.call_count == 3
+    data = json.loads(model.complete.call_args.args[0][1]["content"])
+    assert set(data) == {"trigger", "test", "context"} and data["test"] == TEST
+
+
+def test_expectation_source_budget(tmp_path, monkeypatch):
+    """验证仅读取旧版指定范围，两次读取和最终回复共享独立预算。"""
+    before, after = tmp_path / "old", tmp_path / "new"
+    before.mkdir()
+    after.mkdir()
+    (before / "code.py").write_text("\n".join(str(i) for i in range(1, 151)))
+    (after / "code.py").write_text("new-only")
+    pair = RevisionPair("old", "new", before, after, "diff")
+    client = agents.ModelClient("https://model.example", "fixture", "", 64000, old_expectation_output_tokens=200)
+    replies = [dict(revision="before", path="code.py", start_line=3),
+               dict(revision="before", path="../outside.py", start_line=1),
+               dict(apply=False, expected_rhs="", reason="已有依据")]
+    transport = Mock(side_effect=[BytesIO(json.dumps({
+        "choices": [{"message": {"content": json.dumps(reply)}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 30},
+    }).encode()) for reply in replies])
+    monkeypatch.setattr(agents, "urlopen", transport)
+    assert not cli.derive_expectation(pair, agents.Candidate(**FINDING, test=TEST), client).apply
+    sent = [json.loads(call.args[0].data) for call in transport.call_args_list]
+    assert [p["max_tokens"] for p in sent] == [200, 170, 140]
+    assert "OldSourceRequest" not in sent[-1]["messages"][0]["content"]
+    assert json.loads(sent[1]["messages"][-1]["content"])["file_result"].splitlines() == [
+        str(i) for i in range(3, 103)]
+    assert [r.old_source_status for r in client.requests] == ["included", "unavailable", None]
+    assert all(r.candidate_stage == "old_expectation" for r in client.requests)
+    assert client.output_tokens == 90 and client.input_tokens == 300
+
+
+def test_expectation_limit_from_env(monkeypatch):
+    """验证推导额度独立配置并拒绝无效额度。"""
+    monkeypatch.setenv("PR_MODEL_URL", "https://model.example")
+    monkeypatch.setenv("PR_MODEL_NAME", "fixture")
+    monkeypatch.setenv("PR_OLD_EXPECTATION_OUTPUT_TOKENS", "256")
+    assert agents.ModelClient.from_env().old_expectation_output_tokens == 256
+    monkeypatch.setenv("PR_OLD_EXPECTATION_OUTPUT_TOKENS", "0")
+    with pytest.raises(agents.ModelError, match="PR_OLD_EXPECTATION_OUTPUT_TOKENS"):
+        agents.ModelClient.from_env()

@@ -41,6 +41,28 @@ def test_classify(phases, exit_code, expected):
     assert outcome == expected
 
 
+@pytest.mark.parametrize(("change", "comparison", "expected"), [
+    ({}, "result == 3, result", "target_call_failed"),
+    ({}, "result == 3", "target_call_failed"),
+    ({}, "other == 3", "unverified"),
+    ({"call_span": [2, 2, 26, 33], "callee": "build"}, "result == 3", "unverified"),
+    ({"file": "/tests/test_case.py"}, "result == 3", "unverified"),
+    ({"callee_file": "/lib/helper.py"}, "result == 3", "unverified"),
+    ({"message_sha256": None}, "result == 3", "unverified"),
+    ({"exception": "TypeError", "error_class": "builtins.TypeError"}, "result == 3", "unverified"),
+])
+def test_target_call_failure(change, comparison, expected):
+    """验证断言消息不影响项目调用归因，嵌套调用及证据不符的异常仍待验证。"""
+    source = f"def test_sample():\n    result = qs.aggregate(build())\n    assert {comparison}\n"
+    test = Case(source=source, node_id=TEST_ID, assertion_line=3)
+    call = phase("call", "failed", exception="AttributeError", error_class="builtins.AttributeError",
+                 test_line=2, call_span=[2, 2, 13, 34], callee="aggregate", callee_file="/app/query.py",
+                 file="/app/compiler.py", line=577, message_sha256="a" * 64)
+    call.update(change)
+    assert _classify([phase("setup"), call, phase("teardown")], 1, test)[0] == expected
+    assert _classify([phase("setup"), call, phase("teardown", "failed")], 1, test)[0] == "unverified"
+
+
 @docker_required
 @pytest.mark.parametrize(
     ("after", "expected"),

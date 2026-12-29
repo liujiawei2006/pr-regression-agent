@@ -1,6 +1,6 @@
 # PR Regression Agent
 
-用可复跑的测试验证 Python PR 是否破坏了已有行为。输入一个 GitHub PR 链接，工具会固定改动前后的 Git 提交，让模型分析代码改动，并在两个独立的 Docker 容器中运行同一份 pytest 用例。只有**旧版通过、新版在指定断言失败**，报告才会标为「已复现」。
+用可复跑的测试验证 Python PR 是否破坏了已有行为。输入一个 GitHub PR 链接，工具会固定改动前后的 Git 提交，让模型分析代码改动，并在两个独立的 Docker 容器中运行同一份 pytest 用例。只有**旧版通过、新版在指定断言失败或目标项目调用抛出经核实的 AttributeError**，报告才会标为「已复现」。
 
 当前面向可公开读取的 GitHub PR，适合依赖能预装到同一测试镜像的 Python 项目。默认双阶段模式根据执行结果动态选择后续验证，通过场景枚举、测试变体生成和确定性语法修复扩大验证范围。
 
@@ -110,6 +110,20 @@ pr-regression-agent https://github.com/liujiawei2006/academic-affairs-qa/pull/1 
 | `single` | PR diff 和执行环境 | 同一会话定位候选、生成测试，随后由 Docker 验证 |
 | `dual`（默认） | 候选阶段只使用 PR diff。生成初始测试、补充测试和变体时加入执行环境。定向及关联探索使用原用例和两版结果 | 逐条生成测试并验证，根据执行反馈追加场景探索 |
 
+默认由模型从最多 5 个场景中选择最多 3 个生成测试。单次审查和批量评测均可添加 `--structured-scenarios`，仅在 `dual` 中启用结构化组合。固定快照脚本可传入 `Report(..., structured_scenarios=True)`。
+
+开启后，空候选补充、双通过重试及已开启的关联探索先提取维度，由程序生成并排序最多 12 组基础条件，再按参数位置展开为最多 24 个核查编号。模型核查后按组合顺序保留最多 5 个场景，取前 3 个生成测试。每轮探索正常使用最多 3 次模型请求，共享 PR 预算。报告的 `structured_scenarios` 记录开关，实际触发后可在顶层或来源候选的 `scenario_plan` 查看组合与入选编号。
+
+当组合及其前提中同时存在输入边界和前序操作、对象状态或消费操作之一，程序依次枚举 `argument_binding=consumer`（后续消费）和 `prior`（形成状态的前序操作），其余组合用 `none`。例如先构造 `e = Expr(x)` 再调用 `finish(e)`，输入 x 归后续消费。若 `prepare(e)` 形成状态后再执行 `finish(y)`，x 归前序操作。模型跳过不合法的位置，并在 `argument_detail` 写明操作与参数路径。程序拒绝位置标签不符、指定位置缺少说明或前序位置缺少状态的场景。该步骤独立于测试执行后的 `--enumerate-parameter-positions`。
+
+对照实验可在单次审查或批量评测中添加 `--risk-ranked-scenarios`。开关默认关闭，开启时自动启用 `dual` 的结构化组合，追加一次模型请求，从 diff 评估行为变化、修改意图、间接影响、兼容性和可见测试覆盖。候选先经 30 次本地覆盖搜索（K），再结合五维风险重排（L），继续使用既有场景核查和选用流程。固定快照可传入 `Report(..., risk_ranked_scenarios=True)`。报告通过 `risk_ranked_scenarios` 记录开关，`scenario_plan` 保存原始评分、覆盖搜索顺序和重排结果。开启后每轮场景探索最多 4 次模型请求，共用 PR 预算。
+
+单次审查和批量评测可加 `--check-trigger`，仅在 `dual` 生效。每个已执行用例用最终源码、候选触发条件及预检环境独立请求一次模型核查。报告中 `trigger_check` 记录判断与理由。条件不符或证据不足时保留原始执行结果，标为待验证，跳过该用例的双通过和关联探索。这个检查依据代码与环境，无法证明运行时分支实际命中。
+
+模型回复校验失败时，`requests[]` 中的 `invalid_reply` 和 `validation_issues` 保留回复正文及字段路径、错误类型和原因。场景请求遇到有正文的 JSON 或结构校验错误时，在保留后续预算的前提下额外纠错一次，`correction_of` 指向原请求序号（从 1 开始）。截断、空正文和预算不足时跳过纠错。各阶段正常请求数另计。
+
+风险评分要求每个输入编号恰好出现一次，`coverage` 的键与 `consumers` 完全相同，后者为空时填 `{}`。这些编号错误也可纠错一次。维度纠错会比对可恢复的原始取值、依赖、互斥和交互端点，允许删除未知引用、自引用和非法交互，或把非法交互缩为合法子集。无法核对原取值、改写有效条件或擅自替换端点时停止本轮探索并保留两次诊断。
+
 在默认双阶段模式基础上，可选择对已复现的候选追加一轮关联场景探索。
 
 ```powershell
@@ -168,11 +182,23 @@ flowchart TD
 
 执行反馈修复默认关闭，仅在 `dual` 模式加 `--repair-tests` 时启用。报告的 `repair_tests` 记录开关。初始候选、双通过后的变体和关联探索变体各自最多追加一次模型审核和一组双版本验证，共用 PR 预算。**已有镜像需按上面的构建命令重新构建**，旧探针缺少调用范围时跳过新的赋值修复。仅在 setup 和 teardown 正常、调用失败位置明确且只有一条目标断言时，才考虑以下修改。
 
+可在单次审查或批量评测中添加 `--check-old-expectation`，让模型在执行前独立推导旧版预期，报告保存为 `expectation_prediction`。同时开启 `--repair-tests` 时，两版均在同一目标断言失败且有旧版断言反馈，才请求模型审核。审核材料仅含旧版反馈。批准后可替换目标等式右侧的整数预期值并双版重跑一次。报告通过 `expectation_audit` 和 `initial_attempt` 保留审核及原始证据。固定快照脚本可使用 `Report(..., check_old_expectation=True)`。
+
+旧版预期推导可按需读取固定旧版快照中的 Python 文件，最多两段，每段最多 100 行、12,000 字符。报告 `requests` 中的 `old_expectation` 记录每次推导请求，`old_source` 和 `old_source_status` 记录请求位置及是否提供片段。每条用例的推导会话共用 `PR_OLD_EXPECTATION_OUTPUT_TOKENS` 指定的输出额度（默认 16,384，正整数）。可选的 `old_expectation_audit` 反馈审核另用一次同等上限，关闭读取。两者同时受全局单次上限和 PR 剩余额度约束。
+
+结构化场景用 `result_dependency` 标记后续操作是否引用前序产物（`uses_result`）、只依赖已形成的状态（`state_only`）或没有前序依赖（`none`）。前两类需填写 `prior_object_state` 和 `dependency_detail`，同一组合可以保留不同依赖方式的调用，按原名额选送测试。
+
+前后操作可以分别构造独立表达式，边界只约束指定的业务位置。若组合或其前提包含前序操作、对象状态，或参数位置为 `prior`，程序在 `scenario_plan.dependency_checks` 中为原编号列出 `uses_result` 和 `state_only` 两条待核查路径。每条都须给出场景或跳过理由。其他组合至少须回复一次。程序仍按组合编号排序，最多保留 5 个场景、选送 3 个测试。
+
+`scenario_plan.skipped` 记录组合编号、依赖方式、跳过类别、理由和 `evidence_lines`。证据为本次请求中 diff 文本的行号，从 1 开始计入文件头和空行，最多 8 个，无直接依据时用空列表。程序检查行号范围，证据能否支持结论仍需核对。缺项、重复路径、错绑和越界引用进入已有的一次格式纠错。正常跳过不触发额外复核。
+
+单次审查和批量评测支持默认关闭的 `--enumerate-parameter-positions`，固定快照可使用 `Report(..., enumerate_parameter_positions=True)`。常规 `dual` 审查结束后，针对含唯一显式 `filter=Q()` 的已执行用例，模型审核同一测试中的其他赋值调用是否支持该过滤参数。每个原用例最多验证三处。程序按审核结果移动参数并用 AST 校验保留数据、调用顺序和断言，然后通过现有执行器验证双版本。报告的 `parameter_position_trials` 保存原用例、搬移变体、模型错误和双版本证据。批量汇总单列变体数和双版本确认数。
+
 - 两版在同一行拒绝同一个关键字时，允许移除候选描述未指定的多余常量参数。
 - 旧版通过、新版在给断言提供结果的查询赋值处报 SQLite 缺列时，要求原候选已指出该列。仅将同一位置、同一异常类型和完全相同的缺列消息纳入目标断言。查询成功仍执行完整原判断，其他错误继续抛出。
 - 旧版通过、新版在目标断言求值时抛出异常时，仅处理测试函数直属的单行 `assert 调用(...) == 常量`。候选的 `suspected` 须事先在同一句中指出调用及“异常类型: 消息”。支持内置 ValueError、TypeError、RuntimeError、IndexError、KeyError 和 AttributeError。探针用消息摘要核对预测，允许预测省略末尾英文句号。重跑时调用一次，成功则按原值比较，仅当异常类型和完整消息与首轮一致时才使目标断言失败，其他异常继续抛出。
 
-- 旧版通过、新版在函数末尾的 `result = call(...)` 抛出上述六类内置异常时，要求下一句直接比较 `assert result == expected`（也允许其他单次比较）。探针用指令范围匹配最外层调用，入口和抛错点均须位于项目内。仅当模型认可公开 API 用法、预期依据、异常归属、与 diff 的关联及契约保留五项时才重跑。无需预先预测完整消息，重跑时核对异常类型、消息摘要、入口及最终抛错位置，正常返回仍执行原比较。
+- 对仍待验证的用例，旧版通过、新版在函数末尾的 `result = call(...)` 抛出上述六类内置异常时，要求下一句直接比较 `assert result == expected`（也允许其他单次比较）。探针用指令范围匹配最外层调用，入口和抛错点均须位于项目内。仅当模型认可公开 API 用法、预期依据、异常归属、与 diff 的关联及契约保留五项时才重跑。无需预先预测完整消息，重跑时核对异常类型、消息摘要、入口及最终抛错位置，正常返回仍执行原比较。
 
 本地构造 `proposed_test`，模型只能审核。报告用 `repair_decision` 记录决定和原因，审核请求失败写入 `retry_error`。重跑后，原始用例及两版日志在 `initial_attempt`，修复用例及两版日志在当前条目，日志字段为 `execution_logs`。双通过分支顶层的 `initial_attempt` 始终指向初始候选，查看变体修复前的证据请用 `variant_attempts[i].initial_attempt`。修复结果不再触发修复或探索。`confirmation_counts` 按用例分别统计首次执行直接确认和执行反馈修复后确认，提升到顶层的变体只计一次。
 
@@ -182,15 +208,31 @@ flowchart TD
 
 双通过探索和关联探索共用变体格式。每条变体在同一次生成请求中返回 `scenario_id`、`expected`、`suspected` 和 `test`。`expected` 描述当前输入下旧版应有的结果，需与目标断言一致。`suspected` 描述当前场景下新版可能出现的行为偏差。修复资格判断、模型审核和报告均使用该变体执行前的预测。任一预测缺失或仅含空白时，整批回复校验失败，保留初始候选并记录 `retry_error`。旧格式变体生成回复不能直接用于新格式回放。
 
-可在 `dual` 命令后加 `--explore-related` 开启关联探索。每个 PR 按候选顺序选择首个原始用例旧版通过、新版目标断言失败的候选，等常规验证完成后再使用剩余预算，最多追加两次模型请求和三组双版本验证。报告的 `explore_related` 记录开关，来源候选保留原用例和判定，关联场景及验证结果分别写入该候选的 `exploration` 和 `variant_attempts`。即使追加请求失败，原始复现证据仍保留，错误记入 `retry_error`。
+可在 `dual` 命令后加 `--explore-related` 开启关联探索。每个 PR 按候选顺序选择首个原始用例直接确认复现的候选，等常规验证完成后再使用剩余预算，默认最多追加两次探索请求，开启结构化组合后最多三次，两种策略均最多追加三组双版本验证。报告的 `explore_related` 记录开关，来源候选保留原用例和判定，关联场景及验证结果分别写入该候选的 `exploration` 和 `variant_attempts`。即使追加请求失败，原始复现证据仍保留，错误记入 `retry_error`。
 
 对于首次双通过的候选，报告中的 `exploration` 保存原调用分析和场景，`variant_attempts` 保存逐条验证结果。顶层优先展示已复现的变体，其次为待验证，最后为两版通过。`initial_attempt` 保留首次证据，`refinement` 记录选中条件和测试。没有可执行变体时保留原结果，模型错误、编号错误和重复用例记入 `retry_error`。
 
 | 结论 | 判定条件 |
 | --- | --- |
-| 已复现 | 至少一个候选的用例在旧版通过，并在新版触发指定文件和行号上的 `AssertionError` |
+| 已复现 | 至少一个候选的用例在旧版通过，新版在指定断言处触发 `AssertionError`，或目标项目调用抛出符合下述条件的 `AttributeError` |
 | 待验证 | 尚未复现，且存在无法确认的候选或流程错误，例如缺少依赖、超时、用例未收集或无法确认目标断言 |
 | 本次未发现 | 审查未提出候选，或所有候选用例在两版均通过 |
+
+默认直接确认的 `target_call_failed` 无需开启修复。旧版须通过，新版在测试函数末尾的 `result = call(...)` 抛出内置 `AttributeError`，下一句目标断言须直接比较该变量（允许断言消息）。要求调用范围与名称匹配、入口和抛错点均在项目内，且 setup 和 teardown 正常。该结果与目标断言失败分别记录。
+
+### 调用链源码检索（已关闭）
+
+单次审查和批量评测均已关闭源码检索。旧命令的 `--retrieve-callers` 和旧实验脚本传入的 `retrieve_callers=True` 会被忽略并提示。场景枚举不再额外读取源码，双版本执行、场景探索和修复开关不受影响。新报告记录 `retrieve_callers: false` 和 `caller_retrieval: null`。
+
+历史报告的 `caller_retrieval` 字段仍可按下表核查。
+
+| 字段 | 含义 |
+| --- | --- |
+| `symbols`、`lines_read`、`snippets`、`duration_ms` | 检索符号、各文件读取行数、带位置和方向的片段、一次本地检索的耗时 |
+| `uses[]` | 每次枚举的分支、候选序号、请求序号、实际提供的片段编号和跳过原因，序号从 1 开始 |
+| `added_input_bytes`、`request_input_tokens`、`request_output_tokens` | 相对原枚举新增的 UTF-8 输入字节数，以及整次枚举的实测 Token。后两项已计入 PR 总用量，服务端未单独计量片段 Token |
+| `scenario_basis` | 模型为各场景给出的组合条件、理由与片段引用。引用只表示模型自述，不能单独证明检索带来增益 |
+| `selected_ids`、`paired_result_ids`、`confirmed_ids` | 通过筛选、获得两版运行结果、严格确认的场景编号。获得两版结果也可能是准备失败，仍需核对目标调用 |
 
 ## 对照评估
 
@@ -230,6 +272,8 @@ python evaluation/run.py --cases evaluation/cases.json
 | --- | --- |
 | [src/pr_regression/source.py](src/pr_regression/source.py) | 获取 GitHub PR 元数据，固定快照和 diff，按需读取源码 |
 | [src/pr_regression/agents.py](src/pr_regression/agents.py) | 模型适配、候选分析、场景枚举、变体生成和 Token 计量 |
+| [src/pr_regression/dimensions.py](src/pr_regression/dimensions.py) | 结构化场景的维度约束、组合排序和场景筛选 |
+| [src/pr_regression/callers.py](src/pr_regression/callers.py) | 有限调用点检索、条件分支片段和场景引用记录 |
 | [src/pr_regression/validation.py](src/pr_regression/validation.py) | Python 语法预检、有限确定性修复及审计记录 |
 | [src/pr_regression/runner.py](src/pr_regression/runner.py)、[docker/](docker/) | 容器执行与 pytest 结果采集 |
 | [src/pr_regression/judge.py](src/pr_regression/judge.py)、[report.py](src/pr_regression/report.py) | 判定回归，保存首轮、变体、修复和模型用量证据 |

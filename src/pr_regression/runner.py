@@ -1,3 +1,4 @@
+import ast
 import json
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -5,10 +6,12 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
+from .judge import matches_target_call
 from .models import CallFailure, Outcome, ProjectCall, RunResult, TestCase
 
 
 def _classify(phases: list, exit_code: int, test: TestCase) -> tuple[Outcome, str]:
+    """根据完整的 pytest 阶段记录区分目标断言、目标调用和未确认失败。"""
     if not phases:
         return "unverified", "未收集或未运行目标测试"
     if not all(isinstance(phase, dict) for phase in phases):
@@ -29,6 +32,18 @@ def _classify(phases: list, exit_code: int, test: TestCase) -> tuple[Outcome, st
         and call.get("line") == test.assertion_line
     ):
         return "target_assertion_failed", f"{call['file']}:{call['line']}: AssertionError"
+    if call.get("exception") == "AttributeError":
+        failure = _call_failure(phases, exit_code, test.assertion_line)
+        if failure and failure.project_call:
+            # 只检查选中测试的末尾断言，断言消息在调用抛错时尚未求值。
+            functions = [node for node in ast.parse(test.source).body if isinstance(node, ast.FunctionDef)
+                         and node.name == test.node_id.partition("::")[2]]
+            if len(functions) == 1:
+                target = functions[0].body[-1]
+                if (isinstance(target, ast.Assert) and target.lineno == test.assertion_line
+                        and matches_target_call(functions[0], target, failure)):
+                    site = failure.project_call
+                    return "target_call_failed", f"{site.callee} 抛出 AttributeError，位置 {site.origin_file}:{site.origin_line}"
     return "unverified", f"call: {call.get('outcome')}，未确认目标断言失败"
 
 

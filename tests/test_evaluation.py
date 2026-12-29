@@ -46,7 +46,7 @@ def test_diff_candidate_does_not_claim_reproduction():
 
 
 def test_batch_reuses_revisions_and_resets_budget(tmp_path, monkeypatch):
-    """验证每个模式使用同一快照和独立预算，且可由磁盘原始报告重算指标。"""
+    """验证各模式共用快照、预算独立，且实验开关只应用于 dual。"""
     case = LabeledCase(url="https://github.com/example/sample/pull/1", before_sha="a"*40,
                        after_sha="b"*40, label="normal")
     cases_file = tmp_path / "cases.json"
@@ -67,11 +67,21 @@ def test_batch_reuses_revisions_and_resets_budget(tmp_path, monkeypatch):
         calls.append(report.mode)
 
     monkeypatch.setattr(run, "review_snapshot", review)
-    assert run.main(["--cases", str(cases_file), "--output", str(tmp_path)]) == 0
+    assert run.main(["--cases", str(cases_file), "--output", str(tmp_path), "--retrieve-callers",
+                     "--risk-ranked-scenarios", "--check-old-expectation", "--repair-tests", "--check-trigger",
+                     "--enumerate-parameter-positions"]) == 0
     batch, = tmp_path.glob("batch-*")
     raw = [Report.model_validate_json(path.read_bytes()) for path in batch.glob("001-*.json")]
     saved = json.loads((batch / "summary.json").read_bytes())
     assert calls == ["diff", "single", "dual"] and len(raw) == 3
+    assert not saved["retrieve_callers"] and not any(r.retrieve_callers for r in raw)
+    assert saved["structured_scenarios"] and [r.mode for r in raw if r.structured_scenarios] == ["dual"]
+    assert saved["risk_ranked_scenarios"] and [r.mode for r in raw if r.risk_ranked_scenarios] == ["dual"]
+    assert saved["check_old_expectation"] and [r.mode for r in raw if r.check_old_expectation] == ["dual"]
+    assert saved["check_trigger"] and [r.mode for r in raw if r.check_trigger] == ["dual"]
+    assert saved["repair_tests"] and [r.mode for r in raw if r.repair_tests] == ["dual"]
+    assert saved["enumerate_parameter_positions"]
+    assert [r.mode for r in raw if r.enumerate_parameter_positions] == ["dual"]
     assert saved["metrics"] == {mode: m.model_dump() for mode, m in summarize([case], raw).items()}
     assert all(r.input_tokens == 10 for r in raw)
     checkout.assert_called_once()

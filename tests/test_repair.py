@@ -9,9 +9,26 @@ import pytest
 from pr_regression import agents, cli
 from pr_regression.models import RunResult
 from pr_regression.preflight import ExecutionContext
-from pr_regression.repair import propose_repair
+from pr_regression.repair import propose_repair, replace_expected_numbers
+from pr_regression.models import TestCase as Case
 from pr_regression.report import Evidence
 from pr_regression.runner import _call_failure
+
+
+@pytest.mark.parametrize(("rhs", "proposed", "allowed"), [
+    ("[(author.pk, 2)]", "[(author.pk, 1)]", True),
+    ("[read(2), 2]", "[read(1), 1]", False),
+    ("[rows[2], 2]", "[rows[1], 1]", False),
+])
+def test_expected_number_patch(rhs, proposed, allowed):
+    """验证反馈修复仅替换预期值，禁止变更求值调用或下标。"""
+    test = Case(source=f"def test_query():\n    assert 查询结果 == {rhs}\n",
+                node_id="test_case.py::test_query", assertion_line=2)
+    revised = replace_expected_numbers(test, proposed)
+    assert bool(revised) is allowed
+    if revised:
+        assert revised.source == test.source.replace(rhs, proposed)
+        assert revised.assertion_line == test.assertion_line
 
 
 @pytest.fixture
